@@ -21,6 +21,7 @@ AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer t
   - [Good to know](#good-to-know)
     - [Page sizes and pagination](#page-sizes-and-pagination)
     - [Partial results on errors](#partial-results-on-errors)
+    - [Throttling and retries](#throttling-and-retries)
     - [AzAPICall Tracking](#azapicall-tracking)
   - [Runtime environment](#runtime-environment)
     - [Azure DevOps](#azure-devops)
@@ -198,6 +199,38 @@ Automatic continuation depends on the API returning a usable token. Some Resourc
 For errors handled by the standard error handler, `-unhandledErrorAction Stop` throws when the error cannot be handled or its applicable retry budget is exhausted. `Continue` and `ContinueQuiet` stop the current request loop and return any previously collected results, allowing the calling script to proceed. They do **not** skip the failed page and continue fetching later pages.
 
 **Returned results may therefore be incomplete.** Inspect logs and API-call tracking before treating them as a complete inventory. `Continue` includes diagnostic details; `ContinueQuiet` omits the parameter dump but still logs the error. Some failures outside the standard handler can still throw regardless of this setting.
+
+### Throttling and retries
+
+When a request is throttled (HTTP 429 and similar), AzAPICall waits as long as the API asks and then retries. It reads the wait from the response: `Retry-After` (seconds or HTTP date), the Cost Management `x-ms-ratelimit-microsoft.costmanagement-*-retry-after` headers, or, for Azure Resource Graph, `x-ms-user-quota-resets-after`. If the response carries none of these, AzAPICall uses its own estimate.
+
+The wait is shared with other requests on the same quota, including requests from `ForEach-Object -Parallel` runspaces that use the same `$azAPICallConf`. Those requests wait until the throttled quota is available again instead of being throttled themselves. Quotas are tracked per scope, so a throttled subscription does not slow down requests to other subscriptions:
+
+| Requests | Shared wait scope |
+| --- | --- |
+| Azure Resource Manager | per subscription (or tenant-level) and per read, write or delete |
+| Azure Resource Graph | one scope |
+| Cost Management query | one scope |
+| Microsoft Graph | per first path segment, for example `users` or `groups` |
+| Other endpoints | per host |
+
+Retries are bounded per `AzAPICall` call. When a budget is exhausted, the call ends as described in [Partial results on errors](#partial-results-on-errors). Change the settings on the configuration returned by `initAzAPICall`:
+
+```POWERSHELL
+$azAPICallConf['throttleSettings'].maxThrottleWaitSeconds = 3600
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `honourRetryAfter` | `$true` | Wait as long as the API asks. `$false` restores the estimated waits of AzAPICall 1.x. |
+| `shareCooldown` | `$true` | Share the wait with other requests on the same quota. |
+| `maxWaitSeconds` | `300` | Upper limit for a single wait. |
+| `jitterMilliseconds` | `500` | Random extra wait after a shared wait, so parallel callers do not retry at the same moment. |
+| `maxThrottleRetries` | `0` | Consecutive throttled retries per call; `0` means unlimited. |
+| `maxThrottleWaitSeconds` | `1800` | Total throttle wait per call; `0` means unlimited. |
+| `maxTokenRefresh` | `2` | Consecutive token refreshes per call after authentication errors. |
+
+`AuthorizationFailed` responses are retried up to 5 times per call; each call has its own count.
 
 ### AzAPICall Tracking
 

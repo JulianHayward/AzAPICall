@@ -49,6 +49,7 @@
     .NOTES
     General notes
     #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'retryAfterSeconds', Justification = 'Read by AzAPICallErrorHandler, which runs in a child scope')]
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
