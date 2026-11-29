@@ -1,0 +1,67 @@
+# Change summary: AzAPICall 2.0.0 → 2.1.0
+
+2.1.0 adds `AzAPICallBatch` and completes the backlog from 1.4.2. AzAPICallBeta 2.1.0 has the same content (it was 1.3.3.2).
+
+## New: AzAPICallBatch
+
+`AzAPICallBatch` runs many requests in one call and returns, for every request, what `AzAPICall` would return for it. See README, "AzAPICallBatch".
+
+- **Microsoft Graph:** `GET` requests to `v1.0` and `beta` travel in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20 requests, one API version per envelope.
+- **Azure Resource Manager (opt-in, `-enableARMBatch`):** `GET` requests and Azure Resource Graph queries to the global ARM host travel in ARM `/batch` envelopes. ARM `/batch` is used by the Azure portal but is **not a documented API**:
+  - Only the configured global host is used; regional hosts would make ARM reject the whole envelope.
+  - Asynchronous results (`202`, more than 20 requests per envelope) are polled.
+  - Two failed envelopes in a row switch ARM batching off for the session (`$azAPICallConf['batchState']`).
+- **Everything else** (other endpoints, other methods, `listenOn Headers` and `Raw`), and a request left alone in a round, is sent with `AzAPICall`.
+- **Per request, the same behaviour as `AzAPICall`:** output shape, paging (next pages of several lists travel together), error rules, `Retry-After`, shared waits per quota, retry budgets, token refresh, `skipOnErrorCode`, `listenOn StatusCode`, and `unhandledErrorAction`.
+  - With `Stop` (default), the first unhandled error throws.
+  - With `Continue` or `ContinueQuiet`, each result carries `Outcome` (`Success`, `Returned`, `Skipped`, `Failed`, `Single`) and `Error`.
+- **Resilience:** a failed envelope's requests are sent one by one (`-noFallback` marks them `Failed`). Requests missing from a response twice are sent one by one.
+- **Azure Resource Graph pacing:** at most 15 queries per round (`batchState.ARGQueriesPerRound`). When the per-user quota is used up, the next round waits for its reset.
+- **Tracking:** each envelope is one record in `arrayAPICallTracking`; each request inside an envelope adds a record to the new `arrayAPICallTrackingBatchItems`.
+
+Measured live (read-only requests, results identical to one `AzAPICall` per request):
+
+| Requests | One `AzAPICall` each | `AzAPICallBatch` |
+| --- | --- | --- |
+| 48 Microsoft Graph requests (lists, counts, single objects, errors) | 9.3 s, 66 HTTP calls | 3.6 s, 18 HTTP calls |
+| 55 ARM requests over 17 subscriptions (`-enableARMBatch`) | 21.1 s, 55 HTTP calls | 3.5 s, 4 HTTP calls |
+| 42 Azure Resource Graph queries (`-enableARMBatch`) | 25.5 s, 58 HTTP calls | 25.3 s, 16 HTTP calls (the Resource Graph quota sets the pace) |
+
+Batching saves HTTP round trips, not quota: every request inside an envelope counts against the service's limits. When running `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly.
+
+## Fixes
+
+- **Storage `NextMarker` pagination (backlog finding 5):** Storage XML listings stopped after the first page.
+  - `AzAPICall` now sets the `marker` query parameter (URL-encoded once, replacing an existing one, other parameters kept).
+  - It continues until `NextMarker` is empty, also across pages without entries.
+  - A marker that repeats the current one ends the call per `unhandledErrorAction` instead of looping.
+
+## Internal changes
+
+- **Internal helper functions travel with the configuration.**
+  - Response shaping, next-page detection, `Retry-After` parsing, throttle scopes and the shared cool-down are separate internal functions now. They are used by `AzAPICall` and `AzAPICallBatch`.
+  - `initAzAPICall` stores their texts in `$azAPICallConf['AzAPICallInternalFunctions']`. Runspaces that only define the function texts from `getAzAPICallFunctions` therefore keep working.
+  - See CONTRIBUTING, "Internal helper functions".
+- **The built-in error handler never sleeps:** all waits are returned to the caller, so `AzAPICallBatch` can apply them per request. The handler contract is documented in CONTRIBUTING, "Error handler contract".
+- `initAzAPICall` creates three new configuration keys: `AzAPICallInternalFunctions`, `arrayAPICallTrackingBatchItems` and `batchState`.
+
+## Compatibility
+
+- **`getAzAPICallFunctions`** returns a fifth key, `funcAzAPICallBatch`.
+- **Use a configuration created by `initAzAPICall` 2.1.0.** Inside the imported module, a configuration created by 2.0.0 still works. In a runspace that only has the function texts, `AzAPICall` 2.1.0 needs a 2.1.0 configuration; it stops with "AzAPICall internal functions are missing" otherwise.
+- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the Storage `NextMarker` fix (verified against recorded 2.0.0 results).
+
+## Backlog
+
+All items listed in `CHANGE_SUMMARY_1.4.1-1.4.2.md` are resolved:
+
+| Item | Resolved in |
+| --- | --- |
+| Bounded token-refresh retries (finding 3), Kusto cluster on refresh (finding 9) | 2.0.0 |
+| Per-call authorization retry state (finding 8) | 2.0.0 |
+| Explicit POST for the OIDC token exchange (finding 1) | 2.0.0 |
+| Storage `NextMarker` pagination (finding 5) | 2.1.0 |
+
+Known limitations:
+- ARM `/batch` is unverified in sovereign clouds (the circuit breaker falls back to single calls).
+- The shape of throttled Microsoft Graph batch items is taken from the documentation; it was not observed live.
