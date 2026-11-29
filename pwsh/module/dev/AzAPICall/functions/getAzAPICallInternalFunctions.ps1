@@ -3,6 +3,7 @@ function getAzAPICallInternalFunctions {
     #only define the AzAPICall function text (see getAzAPICallFunctions) can materialise them on demand
     $internalFunctionNames = @(
         'azAPICallUnroll'
+        'azAPICallAddResponseToCollection'
         'azAPICallUtcNowTicks'
     )
     $internalFunctions = @{}

@@ -733,45 +733,18 @@
                         }
                     }
 
-                    if ($listenOn -eq 'Headers') {
-                        debugAzAPICall -debugMessage "listenOn=Headers ($((($azAPIRequest.Headers)).count))"
-                        $null = $apiCallResultsCollection.Add($azAPIRequest.Headers)
-                    }
-                    elseif ($listenOn -eq 'Content') {
-                        debugAzAPICall -debugMessage "listenOn=Content ($((($azAPIRequestConvertedFromJson)).count))"
-                        if ($uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*") {
-                            $null = $apiCallResultsCollection.AddRange($azAPIRequestConvertedFromJson.data)
-                        }
-                        else {
-                            $null = $apiCallResultsCollection.Add($azAPIRequestConvertedFromJson)
-                        }
-                    }
-                    elseif ($listenOn -eq 'StatusCode') {
+                    if ($listenOn -eq 'StatusCode') {
                         debugAzAPICall -debugMessage "listenOn=StatusCode ($actualStatusCode)"
-                        #$null = $apiCallResultsCollection.Add($actualStatusCode)
                         return [int32]$actualStatusCode
                     }
-                    elseif ($listenOn -eq 'ContentProperties') {
-                        debugAzAPICall -debugMessage "listenOn=ContentProperties ($(($azAPIRequestConvertedFromJson.properties.rows).count))"
-                        if (($azAPIRequestConvertedFromJson.properties.rows).Count -gt 0) {
-                            $null = $apiCallResultsCollection.Add($azAPIRequestConvertedFromJson)
-                        }
+                    $addResponseSplat = @{
+                        listenOn        = $listenOn
+                        collection      = $apiCallResultsCollection
+                        content         = $azAPIRequestConvertedFromJson
+                        rawResponse     = $azAPIRequest
+                        isResourceGraph = ($uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*")
                     }
-                    elseif ($listenOn -eq 'Raw') {
-                        debugAzAPICall -debugMessage "listenOn=Raw ($(($azAPIRequest).count))"
-                        $null = $apiCallResultsCollection.Add($azAPIRequest)
-                    }
-                    else {
-                        if (($azAPIRequestConvertedFromJson).value) {
-                            debugAzAPICall -debugMessage "listenOn=Default(Value) value exists ($((($azAPIRequestConvertedFromJson).value).count))"
-                            foreach ($entry in $azAPIRequestConvertedFromJson.value) {
-                                $null = $apiCallResultsCollection.Add($entry)
-                            }
-                        }
-                        else {
-                            debugAzAPICall -debugMessage 'listenOn=Default(Value) value not exists; return empty array'
-                        }
-                    }
+                    debugAzAPICall -debugMessage (azAPICallAddResponseToCollection @addResponseSplat)
 
                     $isMore = $false
                     if (-not $noPaging) {
