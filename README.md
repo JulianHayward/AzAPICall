@@ -15,7 +15,7 @@ AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer t
       - [Example for Microsoft Graph](#example-for-microsoft-graph)
       - [Example for Azure Resource Manager](#example-for-azure-resource-manager)
   - [Public functions](#public-functions)
-  - [AzAPICallBatch (beta)](#azapicallbatch-beta)
+  - [AzAPICallBatch](#azapicallbatch)
   - [Supported endpoints](#supported-endpoints)
   - [General Parameters](#general-parameters)
   - [AzAPICall Parameters](#azapicall-parameters)
@@ -99,6 +99,7 @@ AzAPICall -uri "$($azAPICallConf['azAPIEndpointUrls'].ARM)/subscriptions/$($subs
 - initAzAPICall
 
 - AzAPICall
+- [AzAPICallBatch](#azapicallbatch)
 - getAzAPICallFunctions
 - getAzAPICallRuleSet
 - createBearerToken
@@ -111,11 +112,9 @@ createBearerToken -AzAPICallConfiguration $azapicallconf -targetEndPoint 'Storag
 Write-Host 'here is the token:' $azAPICallConf['htBearerAccessToken'].Storage
 ```
 
-## AzAPICallBatch (beta)
+## AzAPICallBatch
 
-> Available in the **AzAPICallBeta** package only.
-
-`AzAPICallBatch` runs many requests in one call. Microsoft Graph GET requests are sent in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20. For every request you get what `AzAPICall` would return for it.
+`AzAPICallBatch` (since 2.1.0) runs many requests in one call. Microsoft Graph GET requests are sent in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20. For every request you get what `AzAPICall` would return for it.
 
 ```POWERSHELL
 $graph = $azAPICallConf['azAPIEndpointUrls'].MicrosoftGraph
@@ -138,7 +137,8 @@ $results['groupCount'].Result
 | Request | Route |
 | --- | --- |
 | Microsoft Graph `v1.0` or `beta`, `GET`, `listenOn` `Value`, `Content`, `ContentProperties` or `StatusCode` | `$batch` envelopes (one API version per envelope) |
-| Azure Resource Manager `GET` on the global host (`listenOn` as above, not Azure Resource Graph), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
+| Azure Resource Manager `GET` on the global host (`listenOn` as above), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
+| Azure Resource Graph queries (`POST` with a body to `{ARM}/providers/Microsoft.ResourceGraph/resources`), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
 | Everything else (other endpoints, other methods, `Headers`, `Raw`) | `AzAPICall`, one request at a time |
 
 A request that is the only one left in a round is also sent with `AzAPICall`. This includes the last pages of a long list: when other lists have finished, its remaining pages are fetched by `AzAPICall`'s normal paging.
@@ -156,10 +156,11 @@ A request that is the only one left in a round is also sent with `AzAPICall`. Th
 
 **ARM batching (`-enableARMBatch`, opt-in):** Azure Resource Manager has a `/batch` endpoint that the Azure portal uses but that is **not a documented API**, so it is off by default:
 
-- Only `GET` requests to the global ARM host (for example `https://management.azure.com`) are batched. Regional hosts are sent with `AzAPICall`, because one such URL makes ARM reject the whole envelope.
+- Only `GET` requests and Azure Resource Graph queries to the global ARM host (for example `https://management.azure.com`) are batched. Regional hosts are sent with `AzAPICall`, because one such URL makes ARM reject the whole envelope.
 - `-maxBatchSize` (default 20) can be raised up to 500 for ARM. Above 20, ARM answers asynchronously; AzAPICallBatch polls the result, but this is usually slower than several envelopes of 20.
 - If ARM envelopes fail twice in a row, ARM batching is switched off for the session (`$azAPICallConf['batchState']`, shared by all runspaces using the configuration) and ARM requests are sent with `AzAPICall`.
 - Each request still counts against the ARM limits of its subscription; a throttled subscription only delays its own requests.
+- Azure Resource Graph queries are paced for the per-user quota (by default 15 queries per 5 seconds): at most `$azAPICallConf['batchState'].ARGQueriesPerRound` (15) per round, and when the quota is used up, AzAPICallBatch waits for its reset. Batching saves HTTP calls here, but not time: the quota sets the pace.
 
 **Limits:** batching saves HTTP round trips, not quota: Microsoft Graph and ARM count every request inside an envelope. When you run `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly: each runspace sends up to 20 requests per envelope.
 
