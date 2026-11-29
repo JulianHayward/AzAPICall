@@ -107,6 +107,19 @@
         $saResourceGroupName
     )
 
+    #internal helper functions: defined in the module; in a runspace that only has the AzAPICall function text
+    #(getAzAPICallFunctions) they are defined here, in this call's scope, from the configuration
+    if ($AzAPICallConfiguration['AzAPICallInternalFunctions']) {
+        foreach ($internalFunction in $AzAPICallConfiguration['AzAPICallInternalFunctions'].GetEnumerator()) {
+            if (-not (Test-Path -LiteralPath "function:$($internalFunction.Key)")) {
+                Set-Item -LiteralPath "function:$($internalFunction.Key)" -Value $internalFunction.Value
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath 'function:azAPICallUnroll')) {
+        throw 'Error - AzAPICall internal functions are missing: use a configuration created by initAzAPICall of the same AzAPICall version'
+    }
+
     function debugAzAPICall {
         param (
             [Parameter(Mandatory)]
@@ -386,7 +399,7 @@
         if ($throttleState -and $throttleSettings.shareCooldown) {
             $notBeforeTicks = $throttleState[$throttleScope]
             if ($notBeforeTicks) {
-                $coolDownMilliseconds = [Math]::Ceiling(([long]$notBeforeTicks - [DateTime]::UtcNow.Ticks) / [TimeSpan]::TicksPerMillisecond)
+                $coolDownMilliseconds = [Math]::Ceiling(([long]$notBeforeTicks - (azAPICallUtcNowTicks)) / [TimeSpan]::TicksPerMillisecond)
                 if ($coolDownMilliseconds -gt 0) {
                     if ($throttleSettings.jitterMilliseconds -gt 0) {
                         $coolDownMilliseconds += Get-Random -Minimum 0 -Maximum ([int]$throttleSettings.jitterMilliseconds + 1)
@@ -623,7 +636,7 @@
                                     }
                                     if ($AzAPICallErrorHandlerResponse.throttled -and $throttleState -and $throttleSettings.shareCooldown) {
                                         #publish the cool-down for this quota scope (keep the later one); the gate before the next attempt waits
-                                        $notBeforeTicks = [DateTime]::UtcNow.AddSeconds($retryWaitSeconds).Ticks
+                                        $notBeforeTicks = (azAPICallUtcNowTicks) + [long]($retryWaitSeconds * [TimeSpan]::TicksPerSecond)
                                         [System.Threading.Monitor]::Enter($throttleState.SyncRoot)
                                         try {
                                             if (-not ([long]$throttleState[$throttleScope] -ge $notBeforeTicks)) {
@@ -934,5 +947,5 @@
         ($actualStatusCode -in 200..204 -and -not $isMore ) -or
         ($Method -eq 'HEAD' -and $actualStatusCode -eq 404)
     )
-    return [PSCustomObject]$apiCallResultsCollection
+    azAPICallUnroll -collection $apiCallResultsCollection
 }

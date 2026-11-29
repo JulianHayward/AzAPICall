@@ -53,6 +53,8 @@
     else {
         $AzAPICallConfiguration['AzAPICallRuleSet'].AzAPICallErrorHandler = $funcAzAPICallErrorHandler
     }
+    #internal helper functions travel with the configuration (for runspaces that only define the AzAPICall function text)
+    $AzAPICallConfiguration['AzAPICallInternalFunctions'] = getAzAPICallInternalFunctions
 
     $splatHtParameters = @{
         AzAccountsVersion                   = $AzAccountsVersion
