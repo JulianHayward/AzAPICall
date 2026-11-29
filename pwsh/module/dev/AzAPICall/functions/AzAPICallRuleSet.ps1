@@ -60,14 +60,10 @@ function AzAPICallErrorHandler {
             $sleepSeconds = 3
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: requesting new bearer token ($targetEndpoint) - sleep $sleepSeconds second and try again"
             $doRetry = $true
-            Start-Sleep -Seconds $sleepSeconds
-            #Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: requesting new bearer token ($targetEndpoint)"
-            if ($targetEndPoint -like 'ARM*' -and $targetEndPoint -ne 'ARM') {
-                $targetEndPoint = 'ARM'
-            }
-            createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+            #AzAPICall refreshes the token (within its token-refresh budget) and waits
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'refreshToken'
+                retryAfterSeconds = $sleepSeconds
             }
             return $response
         }
@@ -732,10 +728,11 @@ function AzAPICallErrorHandler {
             $sleepSeconds = 2
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: requesting new bearer token '$targetEndpoint' ($targetCluster) - sleep $sleepSeconds seconds and try again (max retry: $maxTries)"
             $doRetry = $true
-            createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
-            Start-Sleep -Seconds $sleepSeconds
+            #AzAPICall refreshes the Kusto token for $targetCluster; Kusto keeps its own limit
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'refreshToken'
+                retryAfterSeconds = $sleepSeconds
+                tokenRefreshLimit = $maxTries
             }
             return $response
         }

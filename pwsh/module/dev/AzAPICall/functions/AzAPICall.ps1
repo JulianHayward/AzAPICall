@@ -137,6 +137,21 @@
     $tryCounterUnexpectedError = 0
     $tryCounterConnectionRelatedError = 0
     $retryAuthorizationFailed = 5
+    #throttle and retry settings: created by initAzAPICall; defaults apply for configurations without them
+    $throttleSettings = @{
+        honourRetryAfter       = $true
+        shareCooldown          = $true
+        maxWaitSeconds         = 300
+        jitterMilliseconds     = 500
+        maxThrottleRetries     = 0
+        maxThrottleWaitSeconds = 1800
+        maxTokenRefresh        = 2
+    }
+    if ($AzAPICallConfiguration['throttleSettings']) {
+        foreach ($throttleSettingKey in @($AzAPICallConfiguration['throttleSettings'].Keys)) {
+            $throttleSettings[$throttleSettingKey] = $AzAPICallConfiguration['throttleSettings'][$throttleSettingKey]
+        }
+    }
     #retry budgets for this invocation; a hashtable so the error handler (child scope) can update it
     $retryState = @{
         AuthorizationFailed = 0     #AuthorizationFailed retries; limit $retryAuthorizationFailed; kept across pages
@@ -331,6 +346,16 @@
                     $catchResult = $catchResultPlain
                     $tryCounterUnexpectedError++
                     if ($targetEndpoint -eq 'Storage' -and $catchResult -like '*InvalidAuthenticationInfoServer*The token is expired.') {
+                        $retryState.TokenRefresh++
+                        if ($retryState.TokenRefresh -gt $throttleSettings.maxTokenRefresh) {
+                            Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                break
+                            }
+                            else {
+                                throw 'Error - check the last console output for details'
+                            }
+                        }
                         Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - try #$tryCounter; returned: (StatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))) '$($catchResult.error.code)' | '$($catchResult.error.message)' - requesting new bearer token ($targetEndpoint)"
                         createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                         Start-Sleep -Seconds 2
@@ -430,7 +455,35 @@
                         $function:AzAPICallErrorHandler = $AzAPICallConfiguration['AzAPICallRuleSet'].AzAPICallErrorHandler
                         $AzAPICallErrorHandlerResponse = AzAPICallErrorHandler #-AzAPICallConfiguration $AzAPICallConfiguration -uri $uri -catchResult $catchResult -currentTask $currentTask -tryCounter $tryCounter -retryAuthorizationFailed $retryAuthorizationFailed
 
-                        if ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
+                        if ($AzAPICallErrorHandlerResponse.action -eq 'refreshToken') {
+                            $retryState.TokenRefresh++
+                            $tokenRefreshLimit = $throttleSettings.maxTokenRefresh
+                            if ($AzAPICallErrorHandlerResponse.tokenRefreshLimit) {
+                                $tokenRefreshLimit = $AzAPICallErrorHandlerResponse.tokenRefreshLimit
+                            }
+                            if ($retryState.TokenRefresh -gt $tokenRefreshLimit) {
+                                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($tokenRefreshLimit refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                    break
+                                }
+                                else {
+                                    throw 'Error - check the last console output for details'
+                                }
+                            }
+                            if ($AzAPICallErrorHandlerResponse.retryAfterSeconds -gt 0) {
+                                Start-Sleep -Milliseconds ([int]([double]$AzAPICallErrorHandlerResponse.retryAfterSeconds * 1000))
+                            }
+                            if ($targetEndpoint -eq 'Kusto') {
+                                createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                            elseif ($targetEndpoint -like 'ARM*') {
+                                createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                            else {
+                                createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                        }
+                        elseif ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
                             if ($AzAPICallErrorHandlerResponse.action -eq 'retry') {
                                 debugAzAPICall -debugMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - retry"
                                 #the error handler returns the delay instead of sleeping itself
@@ -457,6 +510,9 @@
                 }
                 else {
                     debugAzAPICall -debugMessage "apiStatusCode: '$actualStatusCode' ($($actualStatusCodePhrase))"
+                    #a successful response resets the consecutive budgets (the AuthorizationFailed budget is kept per invocation)
+                    $retryState.TokenRefresh = 0
+                    $retryState.Throttle = 0
 
                     if ($targetEndPoint -eq 'Storage') {
                         try {
