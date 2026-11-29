@@ -156,6 +156,15 @@
 
 
     do {
+        #reset per attempt: never evaluate a status, body or exception left over from a previous attempt
+        $catchResult = $null
+        $catchResultPlain = $null
+        $rawException = $null
+        $azAPIRequest = $null
+        $actualStatusCode = $null
+        $actualStatusCodePhrase = $null
+        $storageResponseXML = $null
+
         if ($uri -notlike 'https://*') {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
             throw "Error - check uri: '$uri'"
@@ -407,7 +416,7 @@
                     }
                     else {
                         debugAzAPICall -debugMessage "apiStatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))"
-                        if ($actualStatusCode -in $skipOnErrorCode) {
+                        if ($skipOnErrorCode -and $actualStatusCode -in $skipOnErrorCode) {
                             debugAzAPICall -debugMessage "skipOnErrorCode: '$($skipOnErrorCode-join ', ')' == apiStatusCode: '$($actualStatusCode)' -> skip"
                             break
                         }
