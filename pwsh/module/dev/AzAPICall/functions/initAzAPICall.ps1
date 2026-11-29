@@ -70,6 +70,19 @@
     $AzAPICallConfiguration['arrayAPICallTracking'] = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     $AzAPICallConfiguration['htBearerAccessToken'] = [System.Collections.Hashtable]::Synchronized((New-Object System.Collections.Hashtable))
 
+    #throttling and retry behaviour; change values on the returned configuration, e.g. $conf['throttleSettings'].maxThrottleWaitSeconds = 3600
+    $AzAPICallConfiguration['throttleSettings'] = @{
+        honourRetryAfter       = $true #wait as long as the server asks (Retry-After); $false restores the pre-2.0.0 estimated waits
+        shareCooldown          = $true #a throttled request makes other requests on the same quota (also in parallel runspaces) wait
+        maxWaitSeconds         = 300 #cap for a single wait
+        jitterMilliseconds     = 500 #random extra wait after a shared cool-down, so parallel callers do not retry at the same instant
+        maxThrottleRetries     = 0 #consecutive throttled retries per call; 0 = unlimited
+        maxThrottleWaitSeconds = 1800 #cumulative throttle wait per call; 0 = unlimited
+        maxTokenRefresh        = 2 #consecutive token refreshes per call
+    }
+    #quota scope -> UTC ticks before which requests on that scope wait; shared across runspaces through the configuration
+    $AzAPICallConfiguration['throttleState'] = [System.Collections.Hashtable]::Synchronized(@{})
+
     Logging -preventWriteOutput $true -logMessage ' Get Az context'
     try {
         $AzAPICallConfiguration['checkContext'] = Get-AzContext -ErrorAction Stop

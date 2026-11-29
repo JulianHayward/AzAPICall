@@ -166,6 +166,48 @@
         return [int][Math]::Max(1, [Math]::Ceiling(($candidates | Measure-Object -Maximum).Maximum))
     }
 
+    function azAPICallGetThrottleScope {
+        #quota scope of a request: requests on the same scope share a throttle cool-down
+        #ARM is metered per subscription and per read/write/delete; Resource Graph per user; Microsoft Graph per workload
+        param (
+            [Parameter(Mandatory)]
+            [string]
+            $Uri,
+
+            [Parameter()]
+            [string]
+            $Method,
+
+            [Parameter()]
+            [string]
+            $TargetEndpoint,
+
+            [Parameter()]
+            [string]
+            $TargetCluster
+        )
+
+        $uriObject = [uri]$Uri
+        $path = $uriObject.AbsolutePath
+        if ($TargetEndpoint -like 'ARM*') {
+            if ($path -like '*/providers/Microsoft.ResourceGraph/*') { return 'ARG' }
+            if ($path -like '*/providers/Microsoft.CostManagement/query*') { return 'ARMCostManagementQuery' }
+            $operation = 'W'
+            if ($Method -in @('GET', 'HEAD')) { $operation = 'R' }
+            elseif ($Method -eq 'DELETE') { $operation = 'D' }
+            if ($path -match '^/subscriptions/([^/]+)') { return "ARM:$($Matches[1].ToLower()):$operation" }
+            return "ARM:tenant:$operation"
+        }
+        if ($TargetEndpoint -eq 'MicrosoftGraph') {
+            $segments = @($path.Trim('/').Split('/') | Where-Object { $_ })
+            $workload = 'root'
+            if ($segments.Count -gt 1) { $workload = $segments[1].ToLower() }
+            return "MicrosoftGraph:$workload"
+        }
+        if ($TargetEndpoint -eq 'Kusto') { return "Kusto:$TargetCluster" }
+        return "$($TargetEndpoint):$($uriObject.Host)"
+    }
+
     #Set defaults
     if (-not $method) { $method = 'GET' }
     if (-not $currentTask) {
@@ -195,6 +237,8 @@
             $throttleSettings[$throttleSettingKey] = $AzAPICallConfiguration['throttleSettings'][$throttleSettingKey]
         }
     }
+    #shared cool-downs (quota scope -> UTC ticks); $null for configurations created before 2.0.0
+    $throttleState = $AzAPICallConfiguration['throttleState']
     #retry budgets for this invocation; a hashtable so the error handler (child scope) can update it
     $retryState = @{
         AuthorizationFailed = 0     #AuthorizationFailed retries; limit $retryAuthorizationFailed; kept across pages
@@ -332,6 +376,22 @@
                     'Content-Type'     = 'application/json';
                     'Authorization'    = "Bearer $($AzAPICallConfiguration['htBearerAccessToken'].$targetEndpoint)";
                     'ConsistencyLevel' = "$consistencyLevel"
+                }
+            }
+        }
+
+        #shared throttle cool-down: wait if this quota scope was throttled (by this or another call/runspace)
+        $throttleScope = azAPICallGetThrottleScope -Uri $uri -Method $method -TargetEndpoint $targetEndpoint -TargetCluster $targetCluster
+        if ($throttleState -and $throttleSettings.shareCooldown) {
+            $notBeforeTicks = $throttleState[$throttleScope]
+            if ($notBeforeTicks) {
+                $coolDownMilliseconds = [Math]::Ceiling(([long]$notBeforeTicks - [DateTime]::UtcNow.Ticks) / [TimeSpan]::TicksPerMillisecond)
+                if ($coolDownMilliseconds -gt 0) {
+                    if ($throttleSettings.jitterMilliseconds -gt 0) {
+                        $coolDownMilliseconds += Get-Random -Minimum 0 -Maximum ([int]$throttleSettings.jitterMilliseconds + 1)
+                    }
+                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - throttle cool-down '$throttleScope': waiting $([Math]::Round($coolDownMilliseconds / 1000, 1)) seconds"
+                    Start-Sleep -Milliseconds ([int]$coolDownMilliseconds)
                 }
             }
         }
@@ -539,7 +599,22 @@
                                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - requested wait $retryWaitSeconds seconds capped at maxWaitSeconds $($throttleSettings.maxWaitSeconds)"
                                         $retryWaitSeconds = $throttleSettings.maxWaitSeconds
                                     }
-                                    Start-Sleep -Milliseconds ([int]($retryWaitSeconds * 1000))
+                                    if ($AzAPICallErrorHandlerResponse.throttled -and $throttleState -and $throttleSettings.shareCooldown) {
+                                        #publish the cool-down for this quota scope (keep the later one); the gate before the next attempt waits
+                                        $notBeforeTicks = [DateTime]::UtcNow.AddSeconds($retryWaitSeconds).Ticks
+                                        [System.Threading.Monitor]::Enter($throttleState.SyncRoot)
+                                        try {
+                                            if (-not ([long]$throttleState[$throttleScope] -ge $notBeforeTicks)) {
+                                                $throttleState[$throttleScope] = $notBeforeTicks
+                                            }
+                                        }
+                                        finally {
+                                            [System.Threading.Monitor]::Exit($throttleState.SyncRoot)
+                                        }
+                                    }
+                                    else {
+                                        Start-Sleep -Milliseconds ([int]($retryWaitSeconds * 1000))
+                                    }
                                 }
                             }
                             if ($AzAPICallErrorHandlerResponse.action -eq 'break') {
