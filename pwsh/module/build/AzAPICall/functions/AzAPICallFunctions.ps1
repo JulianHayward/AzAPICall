@@ -49,6 +49,7 @@ function AzAPICall {
     .NOTES
     General notes
     #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'retryAfterSeconds', Justification = 'Read by AzAPICallErrorHandler, which runs in a child scope')]
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
@@ -123,6 +124,91 @@ function AzAPICall {
         }
     }
 
+    function azAPICallGetRetryAfterSeconds {
+        #returns the wait the server asks for in whole seconds (at least 1), or $null when the response carries none
+        #sources: Retry-After (seconds or HTTP-date), Cost Management '*-retry-after' headers (largest wins),
+        #and the Azure Resource Graph quota reset (hh:mm:ss) when no retry-after header is present
+        param (
+            [Parameter()]
+            [object]
+            $Headers
+        )
+
+        if ($null -eq $Headers) { return $null }
+        $headerValues = @{}
+        if ($Headers -is [System.Collections.IDictionary]) {
+            foreach ($headerKey in $Headers.Keys) { $headerValues["$headerKey".ToLower()] = (@($Headers[$headerKey]) -join ',') }
+        }
+        else {
+            foreach ($header in $Headers) { $headerValues["$($header.Key)".ToLower()] = (@($header.Value) -join ',') }
+        }
+
+        $candidates = [System.Collections.ArrayList]@()
+        foreach ($headerKey in $headerValues.Keys) {
+            if ($headerKey -eq 'retry-after' -or $headerKey -like 'x-ms-ratelimit-microsoft.costmanagement-*-retry-after') {
+                $headerValue = "$($headerValues[$headerKey])".Trim()
+                $number = 0.0
+                $date = [DateTimeOffset]::MinValue
+                if ([double]::TryParse($headerValue, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+                    if ($number -ge 0) { $null = $candidates.Add($number) }
+                }
+                elseif ([DateTimeOffset]::TryParse($headerValue, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$date)) {
+                    $null = $candidates.Add([Math]::Max(0, ($date - [DateTimeOffset]::UtcNow).TotalSeconds))
+                }
+            }
+        }
+        if ($candidates.Count -eq 0 -and $headerValues['x-ms-user-quota-resets-after']) {
+            $timeSpan = [TimeSpan]::Zero
+            if ([TimeSpan]::TryParse($headerValues['x-ms-user-quota-resets-after'], [System.Globalization.CultureInfo]::InvariantCulture, [ref]$timeSpan)) {
+                $null = $candidates.Add($timeSpan.TotalSeconds)
+            }
+        }
+        if ($candidates.Count -eq 0) { return $null }
+        return [int][Math]::Max(1, [Math]::Ceiling(($candidates | Measure-Object -Maximum).Maximum))
+    }
+
+    function azAPICallGetThrottleScope {
+        #quota scope of a request: requests on the same scope share a throttle cool-down
+        #ARM is metered per subscription and per read/write/delete; Resource Graph per user; Microsoft Graph per workload
+        param (
+            [Parameter(Mandatory)]
+            [string]
+            $Uri,
+
+            [Parameter()]
+            [string]
+            $Method,
+
+            [Parameter()]
+            [string]
+            $TargetEndpoint,
+
+            [Parameter()]
+            [string]
+            $TargetCluster
+        )
+
+        $uriObject = [uri]$Uri
+        $path = $uriObject.AbsolutePath
+        if ($TargetEndpoint -like 'ARM*') {
+            if ($path -like '*/providers/Microsoft.ResourceGraph/*') { return 'ARG' }
+            if ($path -like '*/providers/Microsoft.CostManagement/query*') { return 'ARMCostManagementQuery' }
+            $operation = 'W'
+            if ($Method -in @('GET', 'HEAD')) { $operation = 'R' }
+            elseif ($Method -eq 'DELETE') { $operation = 'D' }
+            if ($path -match '^/subscriptions/([^/]+)') { return "ARM:$($Matches[1].ToLower()):$operation" }
+            return "ARM:tenant:$operation"
+        }
+        if ($TargetEndpoint -eq 'MicrosoftGraph') {
+            $segments = @($path.Trim('/').Split('/') | Where-Object { $_ })
+            $workload = 'root'
+            if ($segments.Count -gt 1) { $workload = $segments[1].ToLower() }
+            return "MicrosoftGraph:$workload"
+        }
+        if ($TargetEndpoint -eq 'Kusto') { return "Kusto:$TargetCluster" }
+        return "$($TargetEndpoint):$($uriObject.Host)"
+    }
+
     #Set defaults
     if (-not $method) { $method = 'GET' }
     if (-not $currentTask) {
@@ -137,7 +223,30 @@ function AzAPICall {
     $tryCounterUnexpectedError = 0
     $tryCounterConnectionRelatedError = 0
     $retryAuthorizationFailed = 5
-    #$retryAuthorizationFailedCounter = 0
+    #throttle and retry settings: created by initAzAPICall; defaults apply for configurations without them
+    $throttleSettings = @{
+        honourRetryAfter       = $true
+        shareCooldown          = $true
+        maxWaitSeconds         = 300
+        jitterMilliseconds     = 500
+        maxThrottleRetries     = 0
+        maxThrottleWaitSeconds = 1800
+        maxTokenRefresh        = 2
+    }
+    if ($AzAPICallConfiguration['throttleSettings']) {
+        foreach ($throttleSettingKey in @($AzAPICallConfiguration['throttleSettings'].Keys)) {
+            $throttleSettings[$throttleSettingKey] = $AzAPICallConfiguration['throttleSettings'][$throttleSettingKey]
+        }
+    }
+    #shared cool-downs (quota scope -> UTC ticks); $null for configurations created before 2.0.0
+    $throttleState = $AzAPICallConfiguration['throttleState']
+    #retry budgets for this invocation; a hashtable so the error handler (child scope) can update it
+    $retryState = @{
+        AuthorizationFailed = 0     #AuthorizationFailed retries; limit $retryAuthorizationFailed; kept across pages
+        TokenRefresh        = 0     #consecutive token refreshes; reset on success
+        Throttle            = 0     #consecutive throttled retries; reset on success
+        ThrottleWaitSeconds = 0.0   #cumulative throttle wait in this invocation
+    }
     $apiCallResultsCollection = [System.Collections.ArrayList]@()
     $initialUri = $uri
     $restartDueToDuplicateNextlinkCounter = 0
@@ -156,6 +265,16 @@ function AzAPICall {
 
 
     do {
+        #reset per attempt: never evaluate a status, body or exception left over from a previous attempt
+        $catchResult = $null
+        $catchResultPlain = $null
+        $rawException = $null
+        $azAPIRequest = $null
+        $actualStatusCode = $null
+        $actualStatusCodePhrase = $null
+        $storageResponseXML = $null
+        $retryAfterSeconds = $null
+
         if ($uri -notlike 'https://*') {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
             throw "Error - check uri: '$uri'"
@@ -262,6 +381,22 @@ function AzAPICall {
             }
         }
 
+        #shared throttle cool-down: wait if this quota scope was throttled (by this or another call/runspace)
+        $throttleScope = azAPICallGetThrottleScope -Uri $uri -Method $method -TargetEndpoint $targetEndpoint -TargetCluster $targetCluster
+        if ($throttleState -and $throttleSettings.shareCooldown) {
+            $notBeforeTicks = $throttleState[$throttleScope]
+            if ($notBeforeTicks) {
+                $coolDownMilliseconds = [Math]::Ceiling(([long]$notBeforeTicks - [DateTime]::UtcNow.Ticks) / [TimeSpan]::TicksPerMillisecond)
+                if ($coolDownMilliseconds -gt 0) {
+                    if ($throttleSettings.jitterMilliseconds -gt 0) {
+                        $coolDownMilliseconds += Get-Random -Minimum 0 -Maximum ([int]$throttleSettings.jitterMilliseconds + 1)
+                    }
+                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - throttle cool-down '$throttleScope': waiting $([Math]::Round($coolDownMilliseconds / 1000, 1)) seconds"
+                    Start-Sleep -Milliseconds ([int]$coolDownMilliseconds)
+                }
+            }
+        }
+
         $startAPICall = Get-Date
         $rawException = $null
         $saTokenRefreshed = $false
@@ -301,6 +436,8 @@ function AzAPICall {
                         $actualStatusCode = 'n/a'
                     }
                     $actualStatusCodePhrase = $rawException.Exception.Response.StatusCode
+                    #wait requested by the server (Retry-After and service-specific headers); used by the error handler
+                    $retryAfterSeconds = azAPICallGetRetryAfterSeconds -Headers $rawException.Exception.Response.Headers
                 }
                 else {
                     $actualStatusCodePhrase = 'n/a'
@@ -316,6 +453,16 @@ function AzAPICall {
                     $catchResult = $catchResultPlain
                     $tryCounterUnexpectedError++
                     if ($targetEndpoint -eq 'Storage' -and $catchResult -like '*InvalidAuthenticationInfoServer*The token is expired.') {
+                        $retryState.TokenRefresh++
+                        if ($retryState.TokenRefresh -gt $throttleSettings.maxTokenRefresh) {
+                            Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                break
+                            }
+                            else {
+                                throw 'Error - check the last console output for details'
+                            }
+                        }
                         Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - try #$tryCounter; returned: (StatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))) '$($catchResult.error.code)' | '$($catchResult.error.message)' - requesting new bearer token ($targetEndpoint)"
                         createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                         Start-Sleep -Seconds 2
@@ -378,7 +525,7 @@ function AzAPICall {
                 TryCounter                           = $tryCounter
                 TryCounterUnexpectedError            = $tryCounterUnexpectedError
                 TryCounterConnectionRelatedError     = $tryCounterConnectionRelatedError
-                RetryAuthorizationFailedCounter      = $retryAuthorizationFailedCounter
+                RetryAuthorizationFailedCounter      = $(if ($retryState.AuthorizationFailed) { $retryState.AuthorizationFailed } else { $null })
                 RestartDueToDuplicateNextlinkCounter = $restartDueToDuplicateNextlinkCounter
                 TimeStamp                            = $tstmp
                 Duration                             = $durationAPICall.TotalSeconds
@@ -407,7 +554,7 @@ function AzAPICall {
                     }
                     else {
                         debugAzAPICall -debugMessage "apiStatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))"
-                        if ($actualStatusCode -in $skipOnErrorCode) {
+                        if ($skipOnErrorCode -and $actualStatusCode -in $skipOnErrorCode) {
                             debugAzAPICall -debugMessage "skipOnErrorCode: '$($skipOnErrorCode-join ', ')' == apiStatusCode: '$($actualStatusCode)' -> skip"
                             break
                         }
@@ -415,9 +562,82 @@ function AzAPICall {
                         $function:AzAPICallErrorHandler = $AzAPICallConfiguration['AzAPICallRuleSet'].AzAPICallErrorHandler
                         $AzAPICallErrorHandlerResponse = AzAPICallErrorHandler #-AzAPICallConfiguration $AzAPICallConfiguration -uri $uri -catchResult $catchResult -currentTask $currentTask -tryCounter $tryCounter -retryAuthorizationFailed $retryAuthorizationFailed
 
-                        if ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
+                        if ($AzAPICallErrorHandlerResponse.action -eq 'refreshToken') {
+                            $retryState.TokenRefresh++
+                            $tokenRefreshLimit = $throttleSettings.maxTokenRefresh
+                            if ($AzAPICallErrorHandlerResponse.tokenRefreshLimit) {
+                                $tokenRefreshLimit = $AzAPICallErrorHandlerResponse.tokenRefreshLimit
+                            }
+                            if ($retryState.TokenRefresh -gt $tokenRefreshLimit) {
+                                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($tokenRefreshLimit refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                    break
+                                }
+                                else {
+                                    throw 'Error - check the last console output for details'
+                                }
+                            }
+                            if ($AzAPICallErrorHandlerResponse.retryAfterSeconds -gt 0) {
+                                Start-Sleep -Milliseconds ([int]([double]$AzAPICallErrorHandlerResponse.retryAfterSeconds * 1000))
+                            }
+                            if ($targetEndpoint -eq 'Kusto') {
+                                createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                            elseif ($targetEndpoint -like 'ARM*') {
+                                createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                            else {
+                                createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                        }
+                        elseif ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
                             if ($AzAPICallErrorHandlerResponse.action -eq 'retry') {
                                 debugAzAPICall -debugMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - retry"
+                                #the error handler returns the delay instead of sleeping itself
+                                if ($AzAPICallErrorHandlerResponse.retryAfterSeconds -gt 0) {
+                                    $retryWaitSeconds = [double]$AzAPICallErrorHandlerResponse.retryAfterSeconds
+                                    if ($retryWaitSeconds -gt $throttleSettings.maxWaitSeconds) {
+                                        Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - requested wait $retryWaitSeconds seconds capped at maxWaitSeconds $($throttleSettings.maxWaitSeconds)"
+                                        $retryWaitSeconds = $throttleSettings.maxWaitSeconds
+                                    }
+                                    if ($AzAPICallErrorHandlerResponse.throttled) {
+                                        #throttle budget: consecutive throttled retries (0 = unlimited) and cumulative throttle wait per call
+                                        $retryState.Throttle++
+                                        $retryState.ThrottleWaitSeconds += $retryWaitSeconds
+                                        $throttleBudgetExhausted = $null
+                                        if ($throttleSettings.maxThrottleRetries -gt 0 -and $retryState.Throttle -gt $throttleSettings.maxThrottleRetries) {
+                                            $throttleBudgetExhausted = "maxThrottleRetries $($throttleSettings.maxThrottleRetries) reached"
+                                        }
+                                        elseif ($throttleSettings.maxThrottleWaitSeconds -gt 0 -and $retryState.ThrottleWaitSeconds -gt $throttleSettings.maxThrottleWaitSeconds) {
+                                            $throttleBudgetExhausted = "cumulative throttle wait would exceed maxThrottleWaitSeconds $($throttleSettings.maxThrottleWaitSeconds)"
+                                        }
+                                        if ($throttleBudgetExhausted) {
+                                            Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - throttle budget exhausted ($throttleBudgetExhausted; throttled retries: $($retryState.Throttle - 1); waited: $($retryState.ThrottleWaitSeconds - $retryWaitSeconds) seconds) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                                break
+                                            }
+                                            else {
+                                                throw 'Error - check the last console output for details'
+                                            }
+                                        }
+                                    }
+                                    if ($AzAPICallErrorHandlerResponse.throttled -and $throttleState -and $throttleSettings.shareCooldown) {
+                                        #publish the cool-down for this quota scope (keep the later one); the gate before the next attempt waits
+                                        $notBeforeTicks = [DateTime]::UtcNow.AddSeconds($retryWaitSeconds).Ticks
+                                        [System.Threading.Monitor]::Enter($throttleState.SyncRoot)
+                                        try {
+                                            if (-not ([long]$throttleState[$throttleScope] -ge $notBeforeTicks)) {
+                                                $throttleState[$throttleScope] = $notBeforeTicks
+                                            }
+                                        }
+                                        finally {
+                                            [System.Threading.Monitor]::Exit($throttleState.SyncRoot)
+                                        }
+                                    }
+                                    else {
+                                        Start-Sleep -Milliseconds ([int]($retryWaitSeconds * 1000))
+                                    }
+                                }
                             }
                             if ($AzAPICallErrorHandlerResponse.action -eq 'break') {
                                 break
@@ -438,6 +658,9 @@ function AzAPICall {
                 }
                 else {
                     debugAzAPICall -debugMessage "apiStatusCode: '$actualStatusCode' ($($actualStatusCodePhrase))"
+                    #a successful response resets the consecutive budgets (the AuthorizationFailed budget is kept per invocation)
+                    $retryState.TokenRefresh = 0
+                    $retryState.Throttle = 0
 
                     if ($targetEndPoint -eq 'Storage') {
                         try {
@@ -748,11 +971,15 @@ function AzAPICallErrorHandler {
             $exitMsg = "AzAPICall: exit (after $maxTries tries)"
         }
         else {
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: try again in $tryCounter second(s)"
+            $sleepSeconds = $tryCounter
+            if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSeconds) {
+                $sleepSeconds = $retryAfterSeconds
+            }
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: try again in $sleepSeconds second(s)"
             $doRetry = $true
-            Start-Sleep -Seconds $tryCounter
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'retry' #break or return or returnCollection or retry
+                retryAfterSeconds = $sleepSeconds
             }
             return $response
         }
@@ -775,14 +1002,10 @@ function AzAPICallErrorHandler {
             $sleepSeconds = 3
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: requesting new bearer token ($targetEndpoint) - sleep $sleepSeconds second and try again"
             $doRetry = $true
-            Start-Sleep -Seconds $sleepSeconds
-            #Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: requesting new bearer token ($targetEndpoint)"
-            if ($targetEndPoint -like 'ARM*' -and $targetEndPoint -ne 'ARM') {
-                $targetEndPoint = 'ARM'
-            }
-            createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+            #AzAPICall refreshes the token (within its token-refresh budget) and waits
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'refreshToken'
+                retryAfterSeconds = $sleepSeconds
             }
             return $response
         }
@@ -954,8 +1177,9 @@ function AzAPICallErrorHandler {
             return $response
         }
         else {
-            $script:retryAuthorizationFailedCounter++
-            if ($retryAuthorizationFailedCounter -gt $retryAuthorizationFailed) {
+            #per-invocation budget ($retryState is owned by the caller: AzAPICall)
+            $retryState.AuthorizationFailed++
+            if ($retryState.AuthorizationFailed -gt $retryAuthorizationFailed) {
                 if ($unhandledErrorAction -ne 'ContinueQuiet') {
                     Logging -preventWriteOutput $true -logMessage '- - - - - - - - - - - - - - - - - - - - '
                     Logging -preventWriteOutput $true -logMessage "!1348780b Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository) and provide the following dump" -logMessageForegroundColor 'Yellow'
@@ -965,25 +1189,24 @@ function AzAPICallErrorHandler {
                         Logging -preventWriteOutput $true -logMessage "$($htParameter):$($AzApiCallConfiguration['htParameters'].($htParameter))"
                     }
                 }
-                $script:retryAuthorizationFailedCounter = $null
                 #Throw 'Error: check the last console output for details'
                 $exitMsg = 'AzAPICall: exit'
             }
             else {
                 $doRetry = $true
-                if ($retryAuthorizationFailedCounter -gt 2) {
+                if ($retryState.AuthorizationFailed -gt 2) {
                     $sleepSecondsAuthorizationFailed = 5
-                    if ($retryAuthorizationFailedCounter -gt 3) {
+                    if ($retryState.AuthorizationFailed -gt 3) {
                         $sleepSecondsAuthorizationFailed = 10
                     }
-                    Start-Sleep -Seconds $sleepSecondsAuthorizationFailed
                     $response = @{
-                        action = 'retry' #break or return or returnCollection or retry
+                        action            = 'retry' #break or return or returnCollection or retry
+                        retryAfterSeconds = $sleepSecondsAuthorizationFailed
                     }
                     return $response
                 }
 
-                Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: not reasonable, retry #$retryAuthorizationFailedCounter of $retryAuthorizationFailed"
+                Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: not reasonable, retry #$($retryState.AuthorizationFailed) of $retryAuthorizationFailed"
                 $response = @{
                     action = 'retry' #break or return or returnCollection or retry
                 }
@@ -1225,47 +1448,40 @@ function AzAPICallErrorHandler {
         $actualStatusCode -eq 429
     ) {
         $doRetry = $true
+        #estimated wait (pre-2.0.0 formulas); used when the response carries no Retry-After or honourRetryAfter is off
         $sleepSeconds = 10
         if ($actualStatusCode -eq 429 -and $catchResult.error.code -eq 'OperationNotAllowed') {
             $sleepSeconds = ($sleepSeconds + $tryCounter)
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! (08c926e7) sleeping $sleepSeconds seconds"
-            Write-Host $($catchResult | ConvertTo-Json -Depth 99) -ForegroundColor DarkGreen
-            Start-Sleep -Seconds $sleepSeconds
-            $response = @{
-                action = 'retry' #break or return or returnCollection or retry
-            }
-            return $response
+            $throttleRuleId = '08c926e7'
         }
-        if ($catchResult.error.code -eq '429' -or $catchResult.error.code -eq 429 -or $actualStatusCode -eq 429) {
+        elseif ($catchResult.error.code -eq '429' -or $catchResult.error.code -eq 429 -or $actualStatusCode -eq 429) {
             if ($catchResult.error.message -like '*60 seconds*') {
                 $sleepSeconds = (60 + $tryCounter)
             }
             else {
                 $sleepSeconds = ($sleepSeconds + ($tryCounter * 10))
             }
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! (83f5e825) sleeping $sleepSeconds seconds"
-            Start-Sleep -Seconds $sleepSeconds
-            $response = @{
-                action = 'retry' #break or return or returnCollection or retry
-            }
-            return $response
+            $throttleRuleId = '83f5e825'
         }
-        if ($catchResult.error.code -eq 'ResourceRequestsThrottled' -or $catchResult.error.code -eq 'RateLimiting' -or $catchResult.code -eq 'TooManyRequests') {
-            $sleepSeconds = 4
-            $sleepSeconds = ($sleepSeconds + ($tryCounter * 5))
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! (1cc3d413) sleeping $sleepSeconds seconds"
-            Start-Sleep -Seconds $sleepSeconds
-            $response = @{
-                action = 'retry' #break or return or returnCollection or retry
-            }
-            return $response
+        elseif ($catchResult.error.code -eq 'ResourceRequestsThrottled' -or $catchResult.error.code -eq 'RateLimiting' -or $catchResult.code -eq 'TooManyRequests') {
+            $sleepSeconds = (4 + ($tryCounter * 5))
+            $throttleRuleId = '1cc3d413'
         }
-
-        $sleepSeconds = ($sleepSeconds + $tryCounter)
-        Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! (2b0e9fba) sleeping $sleepSeconds seconds"
-        Start-Sleep -Seconds $sleepSeconds
+        else {
+            $sleepSeconds = ($sleepSeconds + $tryCounter)
+            $throttleRuleId = '2b0e9fba'
+        }
+        $sleepSource = 'estimated'
+        if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds) {
+            $sleepSeconds = $retryAfterSeconds
+            $sleepSource = 'Retry-After'
+        }
+        Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! ($throttleRuleId) sleeping $sleepSeconds seconds ($sleepSource)"
+        #AzAPICall waits (and shares the wait with other calls on the same quota)
         $response = @{
-            action = 'retry' #break or return or returnCollection or retry
+            action            = 'retry' #break or return or returnCollection or retry
+            retryAfterSeconds = $sleepSeconds
+            throttled         = $true
         }
         return $response
     }
@@ -1447,10 +1663,11 @@ function AzAPICallErrorHandler {
             $sleepSeconds = 2
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: requesting new bearer token '$targetEndpoint' ($targetCluster) - sleep $sleepSeconds seconds and try again (max retry: $maxTries)"
             $doRetry = $true
-            createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
-            Start-Sleep -Seconds $sleepSeconds
+            #AzAPICall refreshes the Kusto token for $targetCluster; Kusto keeps its own limit
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'refreshToken'
+                retryAfterSeconds = $sleepSeconds
+                tokenRefreshLimit = $maxTries
             }
             return $response
         }
@@ -1671,7 +1888,7 @@ function createBearerToken {
                 }
 
                 try {
-                    $bearerToken = Invoke-RestMethod $loginUri -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop
+                    $bearerToken = Invoke-RestMethod $loginUri -Method POST -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop
                 }
                 catch {
                     Logging -logMessage " -ERROR: OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'" -logMessageWriteMethod 'Error'
@@ -1844,7 +2061,7 @@ function getAzAPICallFunctions {
 function getAzAPICallRuleSet {
     return $function:AzAPICallErrorHandler.ToString()
 }
-function getAzAPICallVersion { return '1.4.2' }
+function getAzAPICallVersion { return '2.0.0' }
 
 function getJWTDetails {
     <#
@@ -1980,6 +2197,19 @@ function initAzAPICall {
 
     $AzAPICallConfiguration['arrayAPICallTracking'] = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     $AzAPICallConfiguration['htBearerAccessToken'] = [System.Collections.Hashtable]::Synchronized((New-Object System.Collections.Hashtable))
+
+    #throttling and retry behaviour; change values on the returned configuration, e.g. $conf['throttleSettings'].maxThrottleWaitSeconds = 3600
+    $AzAPICallConfiguration['throttleSettings'] = @{
+        honourRetryAfter       = $true #wait as long as the server asks (Retry-After); $false restores the pre-2.0.0 estimated waits
+        shareCooldown          = $true #a throttled request makes other requests on the same quota (also in parallel runspaces) wait
+        maxWaitSeconds         = 300 #cap for a single wait
+        jitterMilliseconds     = 500 #random extra wait after a shared cool-down, so parallel callers do not retry at the same instant
+        maxThrottleRetries     = 0 #consecutive throttled retries per call; 0 = unlimited
+        maxThrottleWaitSeconds = 1800 #cumulative throttle wait per call; 0 = unlimited
+        maxTokenRefresh        = 2 #consecutive token refreshes per call
+    }
+    #quota scope -> UTC ticks before which requests on that scope wait; shared across runspaces through the configuration
+    $AzAPICallConfiguration['throttleState'] = [System.Collections.Hashtable]::Synchronized(@{})
 
     Logging -preventWriteOutput $true -logMessage ' Get Az context'
     try {

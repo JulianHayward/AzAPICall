@@ -1,1 +1,1 @@
-function getAzAPICallVersion { return '1.4.2' }
+function getAzAPICallVersion { return '2.0.0' }
