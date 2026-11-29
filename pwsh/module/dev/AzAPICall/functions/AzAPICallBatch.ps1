@@ -19,7 +19,13 @@ function AzAPICallBatch {
     Continue or ContinueQuiet (the request ends with Outcome 'Failed' and the results collected so far).
 
     .PARAMETER maxBatchSize
-    Requests per $batch envelope (Microsoft Graph allows at most 20).
+    Requests per envelope. Microsoft Graph envelopes are capped at 20. ARM accepts up to 500, but more than 20 makes
+    ARM answer asynchronously (polled; slower in practice), so 20 is the default.
+
+    .PARAMETER enableARMBatch
+    Also send Azure Resource Manager GET requests (global host only, not Azure Resource Graph) in ARM /batch envelopes.
+    ARM /batch is not a documented API: if envelopes fail twice in a row, ARM batching is switched off for the
+    session ($AzAPICallConfiguration['batchState']) and ARM requests are sent with AzAPICall one by one.
 
     .PARAMETER noFallback
     When a whole envelope fails, mark its requests 'Failed' instead of sending them with AzAPICall one by one.
@@ -50,13 +56,17 @@ function AzAPICallBatch {
         $unhandledErrorAction = 'Stop',
 
         [Parameter()]
-        [ValidateRange(1, 20)]
+        [ValidateRange(1, 500)]
         [int]
         $maxBatchSize = 20,
 
         [Parameter()]
         [switch]
-        $noFallback
+        $noFallback,
+
+        [Parameter()]
+        [switch]
+        $enableARMBatch
     )
 
     #internal helper functions (see AzAPICall)
@@ -97,6 +107,15 @@ function AzAPICallBatch {
     }
     $useSharedCooldown = [bool]($AzAPICallConfiguration['throttleState'] -and $throttleSettings.shareCooldown)
     $graphUrl = $AzAPICallConfiguration['azAPIEndpointUrls'].MicrosoftGraph
+    $armUrl = $AzAPICallConfiguration['azAPIEndpointUrls'].ARM
+    #ARM /batch circuit breaker, shared across runspaces through the configuration (created by initAzAPICall)
+    $batchState = $AzAPICallConfiguration['batchState']
+    if ($null -eq $batchState) { $batchState = @{ ARMBatchOuterFailures = 0; ARMBatchDisabled = $false } }
+    if ($enableARMBatch) {
+        debugAzAPICallBatch -debugMessage "ARM /batch enabled (opt-in; switched off for this session: $($batchState.ARMBatchDisabled))"
+    }
+    $armBatchPollTimeoutSeconds = 120
+    if ($batchState.ARMBatchPollTimeoutSeconds) { $armBatchPollTimeoutSeconds = $batchState.ARMBatchPollTimeoutSeconds }
     #item records (created by initAzAPICall); envelopes are tracked by AzAPICall in arrayAPICallTracking
     $batchItemTracking = $AzAPICallConfiguration['arrayAPICallTrackingBatchItems']
     $batchableListenOn = @('Value', 'Content', 'ContentProperties', 'StatusCode')
@@ -178,13 +197,28 @@ function AzAPICallBatch {
     #region helpers
     function getRoute {
         param ([Parameter(Mandatory)][hashtable]$workItem)
-        if ($workItem.ForceSingle -or $workItem.Method -ne 'GET' -or $workItem.Body -or $workItem.ListenOn -notin $batchableListenOn -or -not $graphUrl) {
+        if ($workItem.ForceSingle -or $workItem.Method -ne 'GET' -or $workItem.Body -or $workItem.ListenOn -notin $batchableListenOn) {
             return 'Single'
         }
-        if ($workItem.Uri -match "^$([regex]::Escape($graphUrl))/(v1\.0|beta)(/.*)$") {
+        if ($graphUrl -and $workItem.Uri -match "^$([regex]::Escape($graphUrl))/(v1\.0|beta)(/.*)$") {
             return "GraphBatch:$($Matches[1])"
         }
+        #ARM /batch (opt-in): only the global host exactly as configured (a regional host or a port in any item
+        #makes ARM reject the whole envelope); Azure Resource Graph has its own quota and stays out
+        if ($enableARMBatch -and -not $batchState.ARMBatchDisabled -and $armUrl -and
+            $workItem.Uri.StartsWith("$armUrl/", [System.StringComparison]::OrdinalIgnoreCase) -and
+            $workItem.Uri -notmatch '/providers/Microsoft\.ResourceGraph/') {
+            return 'ARMBatch'
+        }
         return 'Single'
+    }
+
+    function getRouteEndpoint {
+        #target endpoint of a batch route (for the error handler, throttle scopes and token refresh); $null for 'Single'
+        param ([Parameter(Mandatory)][string]$route)
+        if ($route -like 'GraphBatch:*') { return 'MicrosoftGraph' }
+        if ($route -eq 'ARMBatch') { return 'ARM' }
+        return $null
     }
 
     function setFinal {
@@ -311,7 +345,7 @@ function AzAPICallBatch {
 
     function processItemResponse {
         #one item of a $batch response, handled like AzAPICall handles one response
-        param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][int]$status, $headers, $body)
+        param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][int]$status, $headers, $body, [Parameter(Mandatory)][string]$endpoint)
         $itemResult = $results[$workItem.Id]
         $itemResult.StatusCode = $status
         $nowTicks = azAPICallUtcNowTicks
@@ -409,7 +443,7 @@ function AzAPICallBatch {
             body                     = $workItem.Body
             listenOn                 = $workItem.ListenOn
             currentTask              = $workItem.CurrentTask
-            targetEndpoint           = 'MicrosoftGraph'
+            targetEndpoint           = $endpoint
             targetCluster            = $null
             validateAccess           = $workItem.ValidateAccess
             unhandledErrorAction     = $workItem.UnhandledErrorAction
@@ -441,7 +475,7 @@ function AzAPICallBatch {
                     return
                 }
                 if ($useSharedCooldown) {
-                    $throttleScope = azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint 'MicrosoftGraph'
+                    $throttleScope = azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint $endpoint
                     $null = azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope $throttleScope -setSeconds $waitSeconds
                 }
             }
@@ -453,10 +487,10 @@ function AzAPICallBatch {
             $tokenRefreshLimit = $throttleSettings.maxTokenRefresh
             if ($handlerResponse.tokenRefreshLimit) { $tokenRefreshLimit = $handlerResponse.tokenRefreshLimit }
             if ($workItem.RetryState.TokenRefresh -gt $tokenRefreshLimit) {
-                stopOrFail -workItem $workItem -reason "token refresh budget exhausted ($tokenRefreshLimit refreshes, MicrosoftGraph)"
+                stopOrFail -workItem $workItem -reason "token refresh budget exhausted ($tokenRefreshLimit refreshes, $endpoint)"
                 return
             }
-            $null = $tokenRefreshEndpoints.Add('MicrosoftGraph')
+            $null = $tokenRefreshEndpoints.Add($endpoint)
             $workItem.NotBeforeTicks = $nowTicks + [long]([double]$handlerResponse.retryAfterSeconds * [TimeSpan]::TicksPerSecond)
             return
         }
@@ -473,16 +507,91 @@ function AzAPICallBatch {
         setFinal -workItem $workItem -outcome 'Failed' -resultFromCollection
     }
 
+    function processEnvelopeItems {
+        #item responses of one envelope (@{ Key; Status; Headers; Body }) -> per-item handling, tracking, missing responses
+        param (
+            [Parameter(Mandatory)][hashtable]$itemsByKey,
+            [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$itemResponses,
+            [Parameter(Mandatory)][string]$via,
+            [Parameter(Mandatory)][string]$endpoint,
+            [Parameter(Mandatory)][string]$batchUri,
+            [Parameter(Mandatory)][double]$durationSeconds
+        )
+        $answered = @{}
+        foreach ($itemResponse in $itemResponses) {
+            $key = [string]$itemResponse.Key
+            $workItem = $itemsByKey[$key]
+            if ($null -eq $workItem -or $answered.ContainsKey($key)) { continue }
+            $answered[$key] = $true
+            $results[$workItem.Id].Via = $via
+            $itemStatus = [int]$itemResponse.Status
+            if ($null -ne $batchItemTracking) {
+                $null = $batchItemTracking.Add([PSCustomObject]@{
+                        CurrentTask                          = $workItem.CurrentTask
+                        TargetEndpoint                       = $endpoint
+                        Uri                                  = $workItem.Uri
+                        Method                               = $workItem.Method
+                        TryCounter                           = $workItem.TryCounter
+                        TryCounterUnexpectedError            = $workItem.UnexpectedErrorCount
+                        TryCounterConnectionRelatedError     = 0
+                        RetryAuthorizationFailedCounter      = $(if ($workItem.RetryState.AuthorizationFailed) { $workItem.RetryState.AuthorizationFailed } else { $null })
+                        RestartDueToDuplicateNextlinkCounter = $workItem.DuplicateLinkRestarts
+                        TimeStamp                            = (Get-Date -Format 'yyyyMMddHHmmssms')
+                        Duration                             = $durationSeconds
+                        StatusCode                           = $itemStatus
+                        StatusCodePhrase                     = $(try { [string][System.Net.HttpStatusCode]$itemStatus } catch { 'n/a' })
+                        RawException                         = $null
+                        BatchItemId                          = $workItem.Id
+                        BatchRound                           = $round
+                        BatchUri                             = $batchUri
+                        Via                                  = $via
+                    })
+            }
+            processItemResponse -workItem $workItem -status $itemStatus -headers $itemResponse.Headers -body $itemResponse.Body -endpoint $endpoint
+        }
+        foreach ($key in $itemsByKey.Keys) {
+            if (-not $answered.ContainsKey($key)) {
+                $workItem = $itemsByKey[$key]
+                $workItem.MissingResponseCount++
+                debugAzAPICallBatch -debugMessage "[$($workItem.Id)] no response in the envelope (#$($workItem.MissingResponseCount))"
+                if ($workItem.MissingResponseCount -ge 2) { $workItem.ForceSingle = $true }
+            }
+        }
+    }
+
+    function useEnvelopeFallback {
+        #a failed envelope: its requests are sent one by one (or fail with -noFallback)
+        param ([Parameter(Mandatory)][object[]]$chunk, [Parameter(Mandatory)][string]$what, [Parameter(Mandatory)][string]$reason, [Parameter(Mandatory)][bool]$fallbackToSingleCalls)
+        Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $currentTask - $what envelope failed ($reason) - $(if ($fallbackToSingleCalls) { 'sending its requests one by one' } else { 'requests fail (-noFallback)' })" -logMessageForegroundColor 'Yellow'
+        foreach ($workItem in $chunk) {
+            if (-not $fallbackToSingleCalls) {
+                stopOrFail -workItem $workItem -reason "$what envelope failed ($reason)"
+            }
+            else {
+                $workItem.ForceSingle = $true
+            }
+        }
+    }
+
+    function getEnvelopeKeys {
+        #per-chunk keys '0'..'n'; caller ids are never sent, so they cannot make the envelope invalid
+        param ([Parameter(Mandatory)][object[]]$chunk)
+        $itemsByKey = @{}
+        for ($i = 0; $i -lt $chunk.Count; $i++) {
+            $itemsByKey["$i"] = $chunk[$i]
+            if ($chunk[$i].NextIsPage) { $chunk[$i].NextIsPage = $false } else { $chunk[$i].TryCounter++ }
+        }
+        return $itemsByKey
+    }
+
     function invokeGraphEnvelope {
-        #sends up to 20 Graph requests in one $batch envelope and processes every item response
+        #sends up to 20 Microsoft Graph requests in one $batch envelope
         param ([Parameter(Mandatory)][string]$version, [Parameter(Mandatory)][object[]]$chunk, [Parameter(Mandatory)][bool]$fallbackToSingleCalls)
         $versionRoot = "$graphUrl/$version"
-        $itemsByKey = @{}
-        $envelopeRequests = for ($i = 0; $i -lt $chunk.Count; $i++) {
-            $workItem = $chunk[$i]
-            $itemsByKey["$i"] = $workItem
-            if ($workItem.NextIsPage) { $workItem.NextIsPage = $false } else { $workItem.TryCounter++ }
-            $envelopeRequest = [ordered]@{ id = "$i"; method = 'GET'; url = $workItem.Uri.Substring($versionRoot.Length) }
+        $itemsByKey = getEnvelopeKeys -chunk $chunk
+        $envelopeRequests = foreach ($key in ($itemsByKey.Keys | Sort-Object { [int]$_ })) {
+            $workItem = $itemsByKey[$key]
+            $envelopeRequest = [ordered]@{ id = $key; method = 'GET'; url = $workItem.Uri.Substring($versionRoot.Length) }
             if ($workItem.ConsistencyLevel) { $envelopeRequest.headers = @{ ConsistencyLevel = $workItem.ConsistencyLevel } }
             $envelopeRequest
         }
@@ -509,58 +618,128 @@ function AzAPICallBatch {
 
         if ($null -eq $envelope -or $envelope -is [string] -or $null -eq $envelope.PSObject.Properties['responses']) {
             $reason = if ($envelopeError) { $envelopeError } elseif ($envelope -is [string]) { "unexpected response '$envelope'" } else { 'no response' }
-            Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $currentTask - Microsoft Graph `$batch envelope failed ($reason) - $(if ($fallbackToSingleCalls) { 'sending its requests one by one' } else { 'requests fail (-noFallback)' })" -logMessageForegroundColor 'Yellow'
-            foreach ($workItem in $chunk) {
-                if (-not $fallbackToSingleCalls) {
-                    stopOrFail -workItem $workItem -reason "Microsoft Graph `$batch envelope failed ($reason)"
-                }
-                else {
-                    $workItem.ForceSingle = $true
-                }
-            }
+            useEnvelopeFallback -chunk $chunk -what "Microsoft Graph `$batch" -reason $reason -fallbackToSingleCalls $fallbackToSingleCalls
             return
         }
+        $itemResponses = @(foreach ($response in @($envelope.responses)) { @{ Key = $response.id; Status = $response.status; Headers = $response.headers; Body = $response.body } })
+        processEnvelopeItems -itemsByKey $itemsByKey -itemResponses $itemResponses -via 'GraphBatch' -endpoint 'MicrosoftGraph' -batchUri $envelopeCall.uri -durationSeconds $envelopeStopwatch.Elapsed.TotalSeconds
+    }
 
-        $answered = @{}
-        foreach ($itemResponse in @($envelope.responses)) {
-            $key = [string]$itemResponse.id
-            $workItem = $itemsByKey[$key]
-            if ($null -eq $workItem -or $answered.ContainsKey($key)) { continue }
-            $answered[$key] = $true
-            $results[$workItem.Id].Via = 'GraphBatch'
-            if ($null -ne $batchItemTracking) {
-                $itemStatus = [int]$itemResponse.status
-                $null = $batchItemTracking.Add([PSCustomObject]@{
-                        CurrentTask                          = $workItem.CurrentTask
-                        TargetEndpoint                       = 'MicrosoftGraph'
-                        Uri                                  = $workItem.Uri
-                        Method                               = $workItem.Method
-                        TryCounter                           = $workItem.TryCounter
-                        TryCounterUnexpectedError            = $workItem.UnexpectedErrorCount
-                        TryCounterConnectionRelatedError     = 0
-                        RetryAuthorizationFailedCounter      = $(if ($workItem.RetryState.AuthorizationFailed) { $workItem.RetryState.AuthorizationFailed } else { $null })
-                        RestartDueToDuplicateNextlinkCounter = $workItem.DuplicateLinkRestarts
-                        TimeStamp                            = (Get-Date -Format 'yyyyMMddHHmmssms')
-                        Duration                             = $envelopeStopwatch.Elapsed.TotalSeconds
-                        StatusCode                           = $itemStatus
-                        StatusCodePhrase                     = $(try { [string][System.Net.HttpStatusCode]$itemStatus } catch { 'n/a' })
-                        RawException                         = $null
-                        BatchItemId                          = $workItem.Id
-                        BatchRound                           = $round
-                        BatchUri                             = $envelopeCall.uri
-                        Via                                  = 'GraphBatch'
-                    })
-            }
-            processItemResponse -workItem $workItem -status ([int]$itemResponse.status) -headers $itemResponse.headers -body $itemResponse.body
-        }
-        foreach ($key in $itemsByKey.Keys) {
-            if (-not $answered.ContainsKey($key)) {
-                $workItem = $itemsByKey[$key]
-                $workItem.MissingResponseCount++
-                debugAzAPICallBatch -debugMessage "[$($workItem.Id)] no response in the envelope (#$($workItem.MissingResponseCount))"
-                if ($workItem.MissingResponseCount -ge 2) { $workItem.ForceSingle = $true }
+    function getRawResponseParts {
+        #status, parsed content and selected headers of a response returned by AzAPICall -listenOn Raw
+        param ($response)
+        $parts = @{ Status = $null; Content = $null; ParseError = $null; Location = $null; RetryAfter = $null }
+        if ($null -eq $response -or $response -is [string] -or -not $response.PSObject.Properties['StatusCode']) { return $parts }
+        $parts.Status = [int]$response.StatusCode
+        if ($response.Headers) {
+            foreach ($headerName in @($response.Headers.Keys)) {
+                if ($headerName -eq 'Location') { $parts.Location = @($response.Headers[$headerName])[0] }
+                if ($headerName -eq 'Retry-After') { $parts.RetryAfter = @($response.Headers[$headerName])[0] }
             }
         }
+        if (-not [string]::IsNullOrWhiteSpace($response.Content)) {
+            try { $parts.Content = $response.Content | ConvertFrom-Json -ErrorAction Stop }
+            catch { $parts.ParseError = $_.Exception.Message }
+        }
+        return $parts
+    }
+
+    function invokeARMBatchPolling {
+        #polls an asynchronous ARM /batch result (202 + Location); returns @{ Items } or @{ Failure }
+        param ([Parameter(Mandatory)][string]$location, $retryAfter, [Parameter(Mandatory)][double]$timeoutSeconds)
+        $waitedSeconds = 0.0
+        $firstWait = 2.0
+        $retryAfterNumber = 0.0
+        if ([double]::TryParse([string]$retryAfter, [ref]$retryAfterNumber) -and $retryAfterNumber -ge 0) { $firstWait = [Math]::Min(2.0, $retryAfterNumber) }
+        if ($firstWait -gt 0) { Start-Sleep -Milliseconds ([int]($firstWait * 1000)); $waitedSeconds += $firstWait }
+        $pollWaits = @(1, 2, 3)
+        $pollCount = 0
+        $pollCall = @{
+            AzAPICallConfiguration = $AzAPICallConfiguration
+            method                 = 'GET'
+            listenOn               = 'Raw'
+            noPaging               = $true
+            unhandledErrorAction   = 'ContinueQuiet'
+            currentTask            = "$currentTask - ARM /batch result (round $round)"
+        }
+        while ($true) {
+            $poll = getRawResponseParts -response (AzAPICall @pollCall -uri $location)
+            if ($poll.Status -eq 202) {
+                if ($waitedSeconds -ge $timeoutSeconds) { return @{ Failure = "no result after $timeoutSeconds seconds" } }
+                $pollWait = if ($pollCount -lt $pollWaits.Count) { $pollWaits[$pollCount] } else { 5 }
+                $pollCount++
+                Start-Sleep -Seconds $pollWait
+                $waitedSeconds += $pollWait
+                continue
+            }
+            if ($poll.Status -ne 200 -or $null -eq $poll.Content) { return @{ Failure = "polling returned $(if ($poll.Status) { $poll.Status } else { 'no response' }) $($poll.ParseError)" } }
+            $items = [System.Collections.ArrayList]@()
+            $pageContent = $poll.Content
+            $pageCount = 0
+            while ($true) {
+                foreach ($item in @($pageContent.value) + @($pageContent.responses)) { if ($null -ne $item) { $null = $items.Add($item) } }
+                if (-not $pageContent.nextLink -or $pageCount -ge 50) { break }
+                $pageCount++
+                $page = getRawResponseParts -response (AzAPICall @pollCall -uri $pageContent.nextLink)
+                if ($page.Status -ne 200 -or $null -eq $page.Content) { return @{ Failure = "result page returned $(if ($page.Status) { $page.Status } else { 'no response' })" } }
+                $pageContent = $page.Content
+            }
+            return @{ Items = @($items) }
+        }
+    }
+
+    function invokeARMEnvelope {
+        #sends ARM GET requests in one /batch envelope (undocumented API: failures fall back and feed the circuit breaker)
+        param ([Parameter(Mandatory)][object[]]$chunk, [Parameter(Mandatory)][bool]$fallbackToSingleCalls, [Parameter(Mandatory)][double]$pollTimeoutSeconds)
+        $itemsByKey = getEnvelopeKeys -chunk $chunk
+        $envelopeRequests = foreach ($key in ($itemsByKey.Keys | Sort-Object { [int]$_ })) {
+            [ordered]@{ httpMethod = 'GET'; name = $key; url = $itemsByKey[$key].Uri }
+        }
+        $envelopeCall = @{
+            AzAPICallConfiguration = $AzAPICallConfiguration
+            uri                    = "$armUrl/batch?api-version=2020-06-01"
+            method                 = 'POST'
+            body                   = (@{ requests = @($envelopeRequests) } | ConvertTo-Json -Depth 5 -Compress)
+            listenOn               = 'Raw'
+            noPaging               = $true
+            unhandledErrorAction   = 'ContinueQuiet'
+            currentTask            = "$currentTask - ARM /batch ($($chunk.Count) requests, round $round)"
+        }
+        $envelopeStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $failure = $null
+        $armItems = $null
+        try {
+            $envelope = getRawResponseParts -response (AzAPICall @envelopeCall)
+            if ($envelope.Status -eq 200 -and $null -ne $envelope.Content) {
+                if ($null -ne $envelope.Content.PSObject.Properties['responses']) { $armItems = @($envelope.Content.responses) }
+                elseif ($null -ne $envelope.Content.PSObject.Properties['value']) { $armItems = @($envelope.Content.value) }
+                else { $failure = 'unexpected response shape' }
+            }
+            elseif ($envelope.Status -eq 202 -and $envelope.Location) {
+                $polled = invokeARMBatchPolling -location $envelope.Location -retryAfter $envelope.RetryAfter -timeoutSeconds $pollTimeoutSeconds
+                if ($polled.Failure) { $failure = $polled.Failure } else { $armItems = $polled.Items }
+            }
+            else {
+                $failure = "status $(if ($envelope.Status) { $envelope.Status } else { 'n/a' }) $($envelope.ParseError)"
+            }
+        }
+        catch {
+            $failure = $_.Exception.Message
+        }
+        $envelopeStopwatch.Stop()
+
+        if ($failure) {
+            $batchState.ARMBatchOuterFailures++
+            if ($batchState.ARMBatchOuterFailures -ge 2 -and -not $batchState.ARMBatchDisabled) {
+                $batchState.ARMBatchDisabled = $true
+                Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $currentTask - ARM /batch failed $($batchState.ARMBatchOuterFailures) times in a row - ARM batching is switched off for this session; ARM requests are sent one by one" -logMessageForegroundColor 'Yellow'
+            }
+            useEnvelopeFallback -chunk $chunk -what 'ARM /batch' -reason $failure -fallbackToSingleCalls $fallbackToSingleCalls
+            return
+        }
+        $batchState.ARMBatchOuterFailures = 0
+        $itemResponses = @(foreach ($armItem in $armItems) { @{ Key = $armItem.name; Status = $armItem.httpStatusCode; Headers = $armItem.headers; Body = $armItem.content } })
+        processEnvelopeItems -itemsByKey $itemsByKey -itemResponses $itemResponses -via 'ARMBatch' -endpoint 'ARM' -batchUri $envelopeCall.uri -durationSeconds $envelopeStopwatch.Elapsed.TotalSeconds
     }
     #endregion helpers
 
@@ -577,8 +756,9 @@ function AzAPICallBatch {
         $earliestWaitMilliseconds = [double]::MaxValue
         foreach ($workItem in $pending) {
             $waitMilliseconds = [Math]::Ceiling(($workItem.NotBeforeTicks - $nowTicks) / [TimeSpan]::TicksPerMillisecond)
-            if ($useSharedCooldown -and (getRoute -workItem $workItem) -ne 'Single') {
-                $throttleScope = azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint 'MicrosoftGraph'
+            $itemEndpoint = getRouteEndpoint -route (getRoute -workItem $workItem)
+            if ($useSharedCooldown -and $itemEndpoint) {
+                $throttleScope = azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint $itemEndpoint
                 $waitMilliseconds = [Math]::Max($waitMilliseconds, (azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope $throttleScope))
             }
             if ($waitMilliseconds -le 0) { $null = $ready.Add($workItem) }
@@ -607,10 +787,16 @@ function AzAPICallBatch {
                 }
                 continue
             }
-            $version = $routeGroup.Name -replace '^GraphBatch:'
-            for ($offset = 0; $offset -lt $groupItems.Count; $offset += $maxBatchSize) {
-                $chunk = @($groupItems[$offset..([Math]::Min($offset + $maxBatchSize, $groupItems.Count) - 1)])
-                invokeGraphEnvelope -version $version -chunk $chunk -fallbackToSingleCalls (-not $noFallback)
+            $chunkSize = $maxBatchSize
+            if ($routeGroup.Name -like 'GraphBatch:*') { $chunkSize = [Math]::Min($maxBatchSize, 20) }
+            for ($offset = 0; $offset -lt $groupItems.Count; $offset += $chunkSize) {
+                $chunk = @($groupItems[$offset..([Math]::Min($offset + $chunkSize, $groupItems.Count) - 1)])
+                if ($routeGroup.Name -eq 'ARMBatch') {
+                    invokeARMEnvelope -chunk $chunk -fallbackToSingleCalls (-not $noFallback) -pollTimeoutSeconds $armBatchPollTimeoutSeconds
+                }
+                else {
+                    invokeGraphEnvelope -version ($routeGroup.Name -replace '^GraphBatch:') -chunk $chunk -fallbackToSingleCalls (-not $noFallback)
+                }
             }
         }
     }
