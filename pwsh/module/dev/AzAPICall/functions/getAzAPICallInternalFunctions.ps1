@@ -4,6 +4,7 @@ function getAzAPICallInternalFunctions {
     $internalFunctionNames = @(
         'azAPICallUnroll'
         'azAPICallAddResponseToCollection'
+        'azAPICallGetNextPage'
         'azAPICallUtcNowTicks'
     )
     $internalFunctions = @{}

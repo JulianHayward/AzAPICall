@@ -748,84 +748,49 @@
 
                     $isMore = $false
                     if (-not $noPaging) {
-                        if (-not [string]::IsNullOrWhiteSpace($azAPIRequestConvertedFromJson.nextLink)) {
+                        $nextPageSplat = @{
+                            content            = $azAPIRequestConvertedFromJson
+                            uri                = $uri
+                            body               = $body
+                            isResourceGraph    = ($uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*")
+                            storageResponseXML = $storageResponseXML
+                        }
+                        $nextPage = azAPICallGetNextPage @nextPageSplat
+                        if ($nextPage.kind -eq 'skipToken') {
                             $isMore = $true
-                            if ($uri -eq $azAPIRequestConvertedFromJson.nextLink) {
+                            if ($nextPage.isDuplicate) {
                                 if ($restartDueToDuplicateNextlinkCounter -gt 3) {
-                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicateNextlinkCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
+                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicateSkipTokenCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
                                     throw 'Error - check the last console output for details'
                                 }
                                 else {
                                     $restartDueToDuplicateNextlinkCounter++
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri is equal to nextLinkUri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri: $uri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: nextLinkUri: $($azAPIRequestConvertedFromJson.nextLink)"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: re-starting (#$($restartDueToDuplicateNextlinkCounter)) '$currentTask'"
+                                    debugAzAPICall -debugMessage "skipTokenLog: `$skipToken: $($nextPage.skipToken) is equal to previous skipToken"
+                                    debugAzAPICall -debugMessage 'skipTokenLog: re-starting'
                                     $apiCallResultsCollection = [System.Collections.ArrayList]@()
-                                    $uri = $initialUri
-                                    Start-Sleep -Seconds 10
                                 }
                             }
-                            else {
-                                $uri = $azAPIRequestConvertedFromJson.nextLink
-                                $notTryCounter = $true
-                                if ($uri -match ':443') {
-                                    $uri = $uri.replace(':443', '')
-                                }
+                            if ($null -ne $nextPage.body) {
+                                debugAzAPICall -debugMessage "`$body: $($nextPage.body)"
+                                $body = $nextPage.body
                             }
-                            debugAzAPICall -debugMessage "nextLink: $Uri"
-                        }
-                        elseif ($azAPIRequestConvertedFromJson.'$skipToken' -and $uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*") {
-                            $isMore = $true
-                            if ($body) {
-                                $bodyHt = $body | ConvertFrom-Json -AsHashtable
-                                if ($bodyHt.options) {
-                                    if ($bodyHt.options.'$skiptoken') {
-                                        if ($bodyHt.options.'$skiptoken' -eq $azAPIRequestConvertedFromJson.'$skipToken') {
-                                            if ($restartDueToDuplicateNextlinkCounter -gt 3) {
-                                                Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicateSkipTokenCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
-                                                throw 'Error - check the last console output for details'
-                                            }
-                                            else {
-                                                $restartDueToDuplicateNextlinkCounter++
-                                                debugAzAPICall -debugMessage "skipTokenLog: `$skipToken: $($azAPIRequestConvertedFromJson.'$skipToken') is equal to previous skipToken"
-                                                debugAzAPICall -debugMessage 'skipTokenLog: re-starting'
-                                                $apiCallResultsCollection = [System.Collections.ArrayList]@()
-                                                $bodyht.options.remove('$skiptoken')
-                                                debugAzAPICall -debugMessage "`$body: $($bodyHt | ConvertTo-Json -Depth 99 | Out-String)"
-                                            }
-                                        }
-                                        else {
-                                            $bodyHt.options.'$skiptoken' = $azAPIRequestConvertedFromJson.'$skipToken'
-                                        }
-                                    }
-                                    else {
-                                        $bodyHt.options.'$skiptoken' = $azAPIRequestConvertedFromJson.'$skipToken'
-                                    }
-                                }
-                                else {
-                                    $bodyHt.options = @{}
-                                    $bodyHt.options.'$skiptoken' = $azAPIRequestConvertedFromJson.'$skipToken'
-                                }
-                                debugAzAPICall -debugMessage "`$body: $($bodyHt | ConvertTo-Json -Depth 99 | Out-String)"
-                                $body = $bodyHt | ConvertTo-Json -Depth 99
-                            }
-
                             $notTryCounter = $true
-                            debugAzAPICall -debugMessage "`$skipToken: $($azAPIRequestConvertedFromJson.'$skipToken')"
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
-                        elseif (-not [string]::IsNullOrWhiteSpace($azAPIRequestConvertedFromJson.'@oData.nextLink')) {
+                        elseif ($nextPage.kind -in @('nextLink', 'odataNextLink', 'propertiesNextLink')) {
                             $isMore = $true
-                            if ($uri -eq $azAPIRequestConvertedFromJson.'@odata.nextLink') {
+                            if ($nextPage.isDuplicate) {
+                                $duplicateCounterName = @{ nextLink = 'restartDueToDuplicateNextlinkCounter'; odataNextLink = 'restartDueToDuplicate@odataNextlinkCounter'; propertiesNextLink = 'restartDueToDuplicateNextlinkCounter' }[$nextPage.kind]
+                                $nextLinkName = @{ nextLink = 'nextLinkUri'; odataNextLink = '@odata.nextLinkUri'; propertiesNextLink = 'nextLinkUri' }[$nextPage.kind]
                                 if ($restartDueToDuplicateNextlinkCounter -gt 3) {
-                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicate@odataNextlinkCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
+                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask $($duplicateCounterName): #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
                                     throw 'Error - check the last console output for details'
                                 }
                                 else {
                                     $restartDueToDuplicateNextlinkCounter++
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri is equal to @odata.nextLinkUri"
+                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri is equal to $nextLinkName"
                                     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri: $uri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: @odata.nextLinkUri: $($azAPIRequestConvertedFromJson.'@odata.nextLink')"
+                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: $($nextLinkName): $($nextPage.uri)"
                                     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: re-starting (#$($restartDueToDuplicateNextlinkCounter)) '$currentTask'"
                                     $apiCallResultsCollection = [System.Collections.ArrayList]@()
                                     $uri = $initialUri
@@ -833,40 +798,13 @@
                                 }
                             }
                             else {
-                                $uri = $azAPIRequestConvertedFromJson.'@odata.nextLink'
+                                $uri = $nextPage.uri
                                 $notTryCounter = $true
                             }
-                            debugAzAPICall -debugMessage "@oData.nextLink: $Uri"
-                        }
-                        elseif ($azAPIRequestConvertedFromJson.properties.nextLink) {
-                            $isMore = $true
-                            if ($uri -eq $azAPIRequestConvertedFromJson.properties.nextLink) {
-                                if ($restartDueToDuplicateNextlinkCounter -gt 3) {
-                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicateNextlinkCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
-                                    throw 'Error - check the last console output for details'
-                                }
-                                else {
-                                    $restartDueToDuplicateNextlinkCounter++
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri is equal to nextLinkUri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri: $uri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: nextLinkUri: $($azAPIRequestConvertedFromJson.properties.nextLink)"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: re-starting (#$($restartDueToDuplicateNextlinkCounter)) '$currentTask'"
-                                    $apiCallResultsCollection = [System.Collections.ArrayList]@()
-                                    $uri = $initialUri
-                                    Start-Sleep -Seconds 10
-                                }
-                            }
-                            else {
-                                $uri = $azAPIRequestConvertedFromJson.properties.nextLink
-                                $notTryCounter = $true
-                            }
-                            debugAzAPICall -debugMessage "nextLink: $Uri"
-                        }
-                        elseif ($storageResponseXML.EnumerationResults.NextMarker) {
-                            debugAzAPICall -debugMessage "NextMarker found: $($storageResponseXML.EnumerationResults.NextMarker)"
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
                         else {
-                            debugAzAPICall -debugMessage 'NextLink/skipToken/NextMarker: none'
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
                     }
                 }
