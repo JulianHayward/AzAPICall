@@ -599,6 +599,27 @@
                                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - requested wait $retryWaitSeconds seconds capped at maxWaitSeconds $($throttleSettings.maxWaitSeconds)"
                                         $retryWaitSeconds = $throttleSettings.maxWaitSeconds
                                     }
+                                    if ($AzAPICallErrorHandlerResponse.throttled) {
+                                        #throttle budget: consecutive throttled retries (0 = unlimited) and cumulative throttle wait per call
+                                        $retryState.Throttle++
+                                        $retryState.ThrottleWaitSeconds += $retryWaitSeconds
+                                        $throttleBudgetExhausted = $null
+                                        if ($throttleSettings.maxThrottleRetries -gt 0 -and $retryState.Throttle -gt $throttleSettings.maxThrottleRetries) {
+                                            $throttleBudgetExhausted = "maxThrottleRetries $($throttleSettings.maxThrottleRetries) reached"
+                                        }
+                                        elseif ($throttleSettings.maxThrottleWaitSeconds -gt 0 -and $retryState.ThrottleWaitSeconds -gt $throttleSettings.maxThrottleWaitSeconds) {
+                                            $throttleBudgetExhausted = "cumulative throttle wait would exceed maxThrottleWaitSeconds $($throttleSettings.maxThrottleWaitSeconds)"
+                                        }
+                                        if ($throttleBudgetExhausted) {
+                                            Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - throttle budget exhausted ($throttleBudgetExhausted; throttled retries: $($retryState.Throttle - 1); waited: $($retryState.ThrottleWaitSeconds - $retryWaitSeconds) seconds) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                                break
+                                            }
+                                            else {
+                                                throw 'Error - check the last console output for details'
+                                            }
+                                        }
+                                    }
                                     if ($AzAPICallErrorHandlerResponse.throttled -and $throttleState -and $throttleSettings.shareCooldown) {
                                         #publish the cool-down for this quota scope (keep the later one); the gate before the next attempt waits
                                         $notBeforeTicks = [DateTime]::UtcNow.AddSeconds($retryWaitSeconds).Ticks
