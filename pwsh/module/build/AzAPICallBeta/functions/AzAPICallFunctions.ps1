@@ -109,7 +109,7 @@ function AzAPICall {
 
     #internal helper functions: defined in the module; in a runspace that only has the AzAPICall function text
     #(getAzAPICallFunctions) they are defined here, in this call's scope, from the configuration
-    if ($AzAPICallConfiguration['AzAPICallInternalFunctions']) {
+    if (-not (Test-Path -LiteralPath 'function:azAPICallUnroll') -and $AzAPICallConfiguration['AzAPICallInternalFunctions']) {
         foreach ($internalFunction in $AzAPICallConfiguration['AzAPICallInternalFunctions'].GetEnumerator()) {
             if (-not (Test-Path -LiteralPath "function:$($internalFunction.Key)")) {
                 Set-Item -LiteralPath "function:$($internalFunction.Key)" -Value $internalFunction.Value
@@ -709,6 +709,22 @@ function AzAPICall {
                             }
                             debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
+                        elseif ($nextPage.kind -eq 'storageNextMarker') {
+                            #Storage XML listings: continue with the marker until NextMarker is empty
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
+                            if ($nextPage.isDuplicate) {
+                                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - Storage NextMarker repeats the current marker - the listing cannot be completed - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                    break
+                                }
+                                else {
+                                    throw 'Error - check the last console output for details'
+                                }
+                            }
+                            $isMore = $true
+                            $uri = $nextPage.uri
+                            $notTryCounter = $true
+                        }
                         else {
                             debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
@@ -896,7 +912,7 @@ function AzAPICallBatch {
     )
 
     #internal helper functions (see AzAPICall)
-    if ($AzAPICallConfiguration['AzAPICallInternalFunctions']) {
+    if (-not (Test-Path -LiteralPath 'function:azAPICallUnroll') -and $AzAPICallConfiguration['AzAPICallInternalFunctions']) {
         foreach ($internalFunction in $AzAPICallConfiguration['AzAPICallInternalFunctions'].GetEnumerator()) {
             if (-not (Test-Path -LiteralPath "function:$($internalFunction.Key)")) {
                 Set-Item -LiteralPath "function:$($internalFunction.Key)" -Value $internalFunction.Value
@@ -942,6 +958,8 @@ function AzAPICallBatch {
     }
     $armBatchPollTimeoutSeconds = 120
     if ($batchState.ARMBatchPollTimeoutSeconds) { $armBatchPollTimeoutSeconds = $batchState.ARMBatchPollTimeoutSeconds }
+    $resourceGraphQueriesPerRound = 15
+    if ($batchState.ARGQueriesPerRound) { $resourceGraphQueriesPerRound = $batchState.ARGQueriesPerRound }
     #item records (created by initAzAPICall); envelopes are tracked by AzAPICall in arrayAPICallTracking
     $batchItemTracking = $AzAPICallConfiguration['arrayAPICallTrackingBatchItems']
     $batchableListenOn = @('Value', 'Content', 'ContentProperties', 'StatusCode')
@@ -981,6 +999,7 @@ function AzAPICallBatch {
             Id                    = $id
             OriginalUri           = [string]$fields['uri']
             Uri                   = [string]$fields['uri']
+            IsResourceGraph       = [bool]($armUrl -and [string]$fields['uri'] -like "$armUrl/providers/Microsoft.ResourceGraph/*")
             Method                = $(if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' })
             Body                  = $fields['body']
             ListenOn              = $itemListenOn
@@ -1023,17 +1042,25 @@ function AzAPICallBatch {
     #region helpers
     function getRoute {
         param ([Parameter(Mandatory)][hashtable]$workItem)
-        if ($workItem.ForceSingle -or $workItem.Method -ne 'GET' -or $workItem.Body -or $workItem.ListenOn -notin $batchableListenOn) {
+        if ($workItem.ForceSingle -or $workItem.ListenOn -notin $batchableListenOn) {
+            return 'Single'
+        }
+        #ARM /batch (opt-in): only the global host exactly as configured (a regional host or a port in any item
+        #makes ARM reject the whole envelope)
+        $armBatchAvailable = $enableARMBatch -and -not $batchState.ARMBatchDisabled -and $armUrl -and
+        $workItem.Uri.StartsWith("$armUrl/", [System.StringComparison]::OrdinalIgnoreCase)
+        if ($workItem.IsResourceGraph) {
+            #Azure Resource Graph queries (POST with a body) travel in ARM /batch envelopes
+            if ($armBatchAvailable -and $workItem.Method -eq 'POST' -and $workItem.Body) { return 'ARMBatch' }
+            return 'Single'
+        }
+        if ($workItem.Method -ne 'GET' -or $workItem.Body) {
             return 'Single'
         }
         if ($graphUrl -and $workItem.Uri -match "^$([regex]::Escape($graphUrl))/(v1\.0|beta)(/.*)$") {
             return "GraphBatch:$($Matches[1])"
         }
-        #ARM /batch (opt-in): only the global host exactly as configured (a regional host or a port in any item
-        #makes ARM reject the whole envelope); Azure Resource Graph has its own quota and stays out
-        if ($enableARMBatch -and -not $batchState.ARMBatchDisabled -and $armUrl -and
-            $workItem.Uri.StartsWith("$armUrl/", [System.StringComparison]::OrdinalIgnoreCase) -and
-            $workItem.Uri -notmatch '/providers/Microsoft\.ResourceGraph/') {
+        if ($armBatchAvailable) {
             return 'ARMBatch'
         }
         return 'Single'
@@ -1135,7 +1162,7 @@ function AzAPICallBatch {
                 try { $pageContent = $page.Content | ConvertFrom-Json -ErrorAction Stop } catch { $pageContent = $page.Content }
                 $results[$workItem.Id].StatusCode = [int]$page.StatusCode
                 $workItem.Pages++
-                $null = azAPICallAddResponseToCollection -listenOn $workItem.ListenOn -collection $workItem.Collection -content $pageContent -rawResponse $page -isResourceGraph $false
+                $null = azAPICallAddResponseToCollection -listenOn $workItem.ListenOn -collection $workItem.Collection -content $pageContent -rawResponse $page -isResourceGraph $workItem.IsResourceGraph
             }
             else {
                 #a value returned by the error handler replaces the result, as in a single call
@@ -1180,6 +1207,16 @@ function AzAPICallBatch {
         if ($status -ge 200 -and $status -le 204) {
             $workItem.RetryState.TokenRefresh = 0
             $workItem.RetryState.Throttle = 0
+            if ($workItem.IsResourceGraph -and $useSharedCooldown) {
+                #Azure Resource Graph quota used up: wait for its reset instead of sending queries that would be throttled
+                $quotaHeaders = convertHeaders -headers $headers
+                if ($quotaHeaders['x-ms-user-quota-remaining'] -eq '0') {
+                    $quotaResetSeconds = azAPICallGetRetryAfterSeconds -Headers @{ 'x-ms-user-quota-resets-after' = $quotaHeaders['x-ms-user-quota-resets-after'] }
+                    if ($quotaResetSeconds) {
+                        $null = azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope 'ARG' -setSeconds $quotaResetSeconds
+                    }
+                }
+            }
             if ($workItem.ListenOn -eq 'StatusCode') {
                 $itemResult.Result = [int32]$status
                 setFinal -workItem $workItem -outcome 'Success'
@@ -1198,12 +1235,27 @@ function AzAPICallBatch {
                 }
             }
             $workItem.Pages++
-            debugAzAPICallBatch -debugMessage "[$($workItem.Id)] $(azAPICallAddResponseToCollection -listenOn $workItem.ListenOn -collection $workItem.Collection -content $content -rawResponse $null -isResourceGraph $false)"
+            debugAzAPICallBatch -debugMessage "[$($workItem.Id)] $(azAPICallAddResponseToCollection -listenOn $workItem.ListenOn -collection $workItem.Collection -content $content -rawResponse $null -isResourceGraph $workItem.IsResourceGraph)"
             if ($workItem.NoPaging) {
                 setFinal -workItem $workItem -outcome 'Success' -resultFromCollection
                 return
             }
-            $nextPage = azAPICallGetNextPage -content $content -uri $workItem.Uri -isResourceGraph $false
+            $nextPage = azAPICallGetNextPage -content $content -uri $workItem.Uri -body $workItem.Body -isResourceGraph $workItem.IsResourceGraph
+            if ($nextPage.kind -eq 'skipToken' -and $null -ne $nextPage.body) {
+                #Azure Resource Graph: the next page is requested with the skip token in the body
+                if ($nextPage.isDuplicate) {
+                    if ($workItem.DuplicateLinkRestarts -gt 3) {
+                        stopOrFail -workItem $workItem -reason "the skip token repeats the previous one (restarted $($workItem.DuplicateLinkRestarts) times)"
+                        return
+                    }
+                    $workItem.DuplicateLinkRestarts++
+                    debugAzAPICallBatch -debugMessage "[$($workItem.Id)] skip token equals the previous one - re-starting (#$($workItem.DuplicateLinkRestarts))"
+                    $workItem.Collection = [System.Collections.ArrayList]@()
+                }
+                $workItem.Body = $nextPage.body
+                $workItem.NextIsPage = $true
+                return
+            }
             if ($nextPage.kind -in @('nextLink', 'odataNextLink', 'propertiesNextLink')) {
                 if ($nextPage.isDuplicate) {
                     if ($workItem.DuplicateLinkRestarts -gt 3) {
@@ -1519,13 +1571,19 @@ function AzAPICallBatch {
         param ([Parameter(Mandatory)][object[]]$chunk, [Parameter(Mandatory)][bool]$fallbackToSingleCalls, [Parameter(Mandatory)][double]$pollTimeoutSeconds)
         $itemsByKey = getEnvelopeKeys -chunk $chunk
         $envelopeRequests = foreach ($key in ($itemsByKey.Keys | Sort-Object { [int]$_ })) {
-            [ordered]@{ httpMethod = 'GET'; name = $key; url = $itemsByKey[$key].Uri }
+            $workItem = $itemsByKey[$key]
+            $requestJson = [ordered]@{ httpMethod = $workItem.Method; name = $key; url = $workItem.Uri } | ConvertTo-Json -Compress
+            if ($workItem.Body) {
+                #the caller's JSON body is embedded as is (no ConvertFrom-Json/ConvertTo-Json round trip that could change values)
+                $requestJson = $requestJson.Substring(0, $requestJson.Length - 1) + ',"content":' + ([string]$workItem.Body).Trim() + '}'
+            }
+            $requestJson
         }
         $envelopeCall = @{
             AzAPICallConfiguration = $AzAPICallConfiguration
             uri                    = "$armUrl/batch?api-version=2020-06-01"
             method                 = 'POST'
-            body                   = (@{ requests = @($envelopeRequests) } | ConvertTo-Json -Depth 5 -Compress)
+            body                   = '{"requests":[' + (@($envelopeRequests) -join ',') + ']}'
             listenOn               = 'Raw'
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
@@ -1606,6 +1664,15 @@ function AzAPICallBatch {
 
         foreach ($routeGroup in @($ready | Group-Object -Property { getRoute -workItem $_ })) {
             $groupItems = @($routeGroup.Group)
+            if ($routeGroup.Name -eq 'ARMBatch') {
+                #Azure Resource Graph allows a few queries per user and window (default 15 per 5 seconds):
+                #send at most that many per round, the others wait for a later round
+                $resourceGraphItems = @($groupItems | Where-Object { $_.IsResourceGraph })
+                if ($resourceGraphItems.Count -gt $resourceGraphQueriesPerRound) {
+                    $deferred = @($resourceGraphItems | Select-Object -Skip $resourceGraphQueriesPerRound)
+                    $groupItems = @($groupItems | Where-Object { $_ -notin $deferred })
+                }
+            }
             if ($routeGroup.Name -eq 'Single' -or $groupItems.Count -eq 1) {
                 #one request alone gains nothing from an envelope (also the long tail of a paged list)
                 foreach ($workItem in $groupItems) {
@@ -1704,8 +1771,18 @@ function azAPICallGetNextPage {
         return @{ kind = 'propertiesNextLink'; uri = $nextUri; isDuplicate = ($uri -eq $nextUri); debugMessage = "nextLink: $nextUri" }
     }
 
-    if ($storageResponseXML.EnumerationResults.NextMarker) {
-        return @{ kind = 'storageNextMarker'; uri = $null; isDuplicate = $false; debugMessage = "NextMarker found: $($storageResponseXML.EnumerationResults.NextMarker)" }
+    if ($storageResponseXML.EnumerationResults.NextMarker -is [string] -and $storageResponseXML.EnumerationResults.NextMarker) {
+        #Storage XML listings: the opaque marker goes into the 'marker' query parameter (encoded once); other parameters stay
+        $marker = $storageResponseXML.EnumerationResults.NextMarker
+        $uriParts = $uri -split '\?', 2
+        $queryParts = @()
+        if ($uriParts.Count -gt 1) { $queryParts = @($uriParts[1] -split '&' | Where-Object { $_ }) }
+        $currentMarker = $null
+        $currentMarkerPart = $queryParts | Where-Object { $_ -like 'marker=*' } | Select-Object -First 1
+        if ($currentMarkerPart) { $currentMarker = [uri]::UnescapeDataString($currentMarkerPart.Substring(7)) }
+        $nextQuery = @($queryParts | Where-Object { $_ -notlike 'marker=*' }) + "marker=$([uri]::EscapeDataString($marker))"
+        $nextUri = "$($uriParts[0])?$($nextQuery -join '&')"
+        return @{ kind = 'storageNextMarker'; uri = $nextUri; isDuplicate = ($currentMarker -ceq $marker); debugMessage = "NextMarker found: $marker" }
     }
 
     return @{ kind = 'none'; uri = $null; isDuplicate = $false; debugMessage = 'NextLink/skipToken/NextMarker: none' }
@@ -3143,7 +3220,7 @@ function initAzAPICall {
     #one record per item of a batch envelope (AzAPICallBatch); arrayAPICallTracking keeps one record per HTTP request
     $AzAPICallConfiguration['arrayAPICallTrackingBatchItems'] = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     #AzAPICallBatch: ARM /batch circuit breaker (opt-in -enableARMBatch); shared by all runspaces using this configuration
-    $AzAPICallConfiguration['batchState'] = [System.Collections.Hashtable]::Synchronized(@{ ARMBatchOuterFailures = 0; ARMBatchDisabled = $false; ARMBatchPollTimeoutSeconds = 120 })
+    $AzAPICallConfiguration['batchState'] = [System.Collections.Hashtable]::Synchronized(@{ ARMBatchOuterFailures = 0; ARMBatchDisabled = $false; ARMBatchPollTimeoutSeconds = 120; ARGQueriesPerRound = 15 })
     $AzAPICallConfiguration['htBearerAccessToken'] = [System.Collections.Hashtable]::Synchronized((New-Object System.Collections.Hashtable))
 
     #throttling and retry behaviour; change values on the returned configuration, e.g. $conf['throttleSettings'].maxThrottleWaitSeconds = 3600
