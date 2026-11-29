@@ -70,7 +70,7 @@ function AzAPICallBatch {
     )
 
     #internal helper functions (see AzAPICall)
-    if ($AzAPICallConfiguration['AzAPICallInternalFunctions']) {
+    if (-not (Test-Path -LiteralPath 'function:azAPICallUnroll') -and $AzAPICallConfiguration['AzAPICallInternalFunctions']) {
         foreach ($internalFunction in $AzAPICallConfiguration['AzAPICallInternalFunctions'].GetEnumerator()) {
             if (-not (Test-Path -LiteralPath "function:$($internalFunction.Key)")) {
                 Set-Item -LiteralPath "function:$($internalFunction.Key)" -Value $internalFunction.Value

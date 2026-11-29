@@ -109,7 +109,7 @@
 
     #internal helper functions: defined in the module; in a runspace that only has the AzAPICall function text
     #(getAzAPICallFunctions) they are defined here, in this call's scope, from the configuration
-    if ($AzAPICallConfiguration['AzAPICallInternalFunctions']) {
+    if (-not (Test-Path -LiteralPath 'function:azAPICallUnroll') -and $AzAPICallConfiguration['AzAPICallInternalFunctions']) {
         foreach ($internalFunction in $AzAPICallConfiguration['AzAPICallInternalFunctions'].GetEnumerator()) {
             if (-not (Test-Path -LiteralPath "function:$($internalFunction.Key)")) {
                 Set-Item -LiteralPath "function:$($internalFunction.Key)" -Value $internalFunction.Value
@@ -708,6 +708,22 @@
                                 $notTryCounter = $true
                             }
                             debugAzAPICall -debugMessage $nextPage.debugMessage
+                        }
+                        elseif ($nextPage.kind -eq 'storageNextMarker') {
+                            #Storage XML listings: continue with the marker until NextMarker is empty
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
+                            if ($nextPage.isDuplicate) {
+                                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - Storage NextMarker repeats the current marker - the listing cannot be completed - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                    break
+                                }
+                                else {
+                                    throw 'Error - check the last console output for details'
+                                }
+                            }
+                            $isMore = $true
+                            $uri = $nextPage.uri
+                            $notTryCounter = $true
                         }
                         else {
                             debugAzAPICall -debugMessage $nextPage.debugMessage

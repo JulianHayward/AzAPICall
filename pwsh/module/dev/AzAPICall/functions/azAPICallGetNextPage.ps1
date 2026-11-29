@@ -71,8 +71,18 @@ function azAPICallGetNextPage {
         return @{ kind = 'propertiesNextLink'; uri = $nextUri; isDuplicate = ($uri -eq $nextUri); debugMessage = "nextLink: $nextUri" }
     }
 
-    if ($storageResponseXML.EnumerationResults.NextMarker) {
-        return @{ kind = 'storageNextMarker'; uri = $null; isDuplicate = $false; debugMessage = "NextMarker found: $($storageResponseXML.EnumerationResults.NextMarker)" }
+    if ($storageResponseXML.EnumerationResults.NextMarker -is [string] -and $storageResponseXML.EnumerationResults.NextMarker) {
+        #Storage XML listings: the opaque marker goes into the 'marker' query parameter (encoded once); other parameters stay
+        $marker = $storageResponseXML.EnumerationResults.NextMarker
+        $uriParts = $uri -split '\?', 2
+        $queryParts = @()
+        if ($uriParts.Count -gt 1) { $queryParts = @($uriParts[1] -split '&' | Where-Object { $_ }) }
+        $currentMarker = $null
+        $currentMarkerPart = $queryParts | Where-Object { $_ -like 'marker=*' } | Select-Object -First 1
+        if ($currentMarkerPart) { $currentMarker = [uri]::UnescapeDataString($currentMarkerPart.Substring(7)) }
+        $nextQuery = @($queryParts | Where-Object { $_ -notlike 'marker=*' }) + "marker=$([uri]::EscapeDataString($marker))"
+        $nextUri = "$($uriParts[0])?$($nextQuery -join '&')"
+        return @{ kind = 'storageNextMarker'; uri = $nextUri; isDuplicate = ($currentMarker -ceq $marker); debugMessage = "NextMarker found: $marker" }
     }
 
     return @{ kind = 'none'; uri = $null; isDuplicate = $false; debugMessage = 'NextLink/skipToken/NextMarker: none' }
