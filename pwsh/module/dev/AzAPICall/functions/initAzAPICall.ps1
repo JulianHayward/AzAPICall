@@ -70,6 +70,8 @@
     Logging -preventWriteOutput $true -logMessage '  Create htParameters succeeded' -logMessageForegroundColor 'Green'
 
     $AzAPICallConfiguration['arrayAPICallTracking'] = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    #one record per item of a batch envelope (AzAPICallBatch); arrayAPICallTracking keeps one record per HTTP request
+    $AzAPICallConfiguration['arrayAPICallTrackingBatchItems'] = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     $AzAPICallConfiguration['htBearerAccessToken'] = [System.Collections.Hashtable]::Synchronized((New-Object System.Collections.Hashtable))
 
     #throttling and retry behaviour; change values on the returned configuration, e.g. $conf['throttleSettings'].maxThrottleWaitSeconds = 3600

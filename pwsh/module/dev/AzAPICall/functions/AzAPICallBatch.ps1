@@ -97,6 +97,8 @@ function AzAPICallBatch {
     }
     $useSharedCooldown = [bool]($AzAPICallConfiguration['throttleState'] -and $throttleSettings.shareCooldown)
     $graphUrl = $AzAPICallConfiguration['azAPIEndpointUrls'].MicrosoftGraph
+    #item records (created by initAzAPICall); envelopes are tracked by AzAPICall in arrayAPICallTracking
+    $batchItemTracking = $AzAPICallConfiguration['arrayAPICallTrackingBatchItems']
     $batchableListenOn = @('Value', 'Content', 'ContentProperties', 'StatusCode')
 
     #region validate input (nothing is sent before every request is valid)
@@ -496,12 +498,14 @@ function AzAPICallBatch {
         }
         $envelope = $null
         $envelopeError = $null
+        $envelopeStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             $envelope = AzAPICall @envelopeCall
         }
         catch {
             $envelopeError = $_.Exception.Message
         }
+        $envelopeStopwatch.Stop()
 
         if ($null -eq $envelope -or $envelope -is [string] -or $null -eq $envelope.PSObject.Properties['responses']) {
             $reason = if ($envelopeError) { $envelopeError } elseif ($envelope -is [string]) { "unexpected response '$envelope'" } else { 'no response' }
@@ -524,6 +528,29 @@ function AzAPICallBatch {
             if ($null -eq $workItem -or $answered.ContainsKey($key)) { continue }
             $answered[$key] = $true
             $results[$workItem.Id].Via = 'GraphBatch'
+            if ($null -ne $batchItemTracking) {
+                $itemStatus = [int]$itemResponse.status
+                $null = $batchItemTracking.Add([PSCustomObject]@{
+                        CurrentTask                          = $workItem.CurrentTask
+                        TargetEndpoint                       = 'MicrosoftGraph'
+                        Uri                                  = $workItem.Uri
+                        Method                               = $workItem.Method
+                        TryCounter                           = $workItem.TryCounter
+                        TryCounterUnexpectedError            = $workItem.UnexpectedErrorCount
+                        TryCounterConnectionRelatedError     = 0
+                        RetryAuthorizationFailedCounter      = $(if ($workItem.RetryState.AuthorizationFailed) { $workItem.RetryState.AuthorizationFailed } else { $null })
+                        RestartDueToDuplicateNextlinkCounter = $workItem.DuplicateLinkRestarts
+                        TimeStamp                            = (Get-Date -Format 'yyyyMMddHHmmssms')
+                        Duration                             = $envelopeStopwatch.Elapsed.TotalSeconds
+                        StatusCode                           = $itemStatus
+                        StatusCodePhrase                     = $(try { [string][System.Net.HttpStatusCode]$itemStatus } catch { 'n/a' })
+                        RawException                         = $null
+                        BatchItemId                          = $workItem.Id
+                        BatchRound                           = $round
+                        BatchUri                             = $envelopeCall.uri
+                        Via                                  = 'GraphBatch'
+                    })
+            }
             processItemResponse -workItem $workItem -status ([int]$itemResponse.status) -headers $itemResponse.headers -body $itemResponse.body
         }
         foreach ($key in $itemsByKey.Keys) {
