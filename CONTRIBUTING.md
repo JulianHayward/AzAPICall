@@ -26,6 +26,39 @@ Contributions to code, documentation, examples, and regression tests are welcome
 
 The [module loader](pwsh/module/dev/AzAPICall/AzAPICall.psm1) dot-sources the files in its `functions` directory. Development imports therefore load the individual files; built imports load the combined file. The manifest determines which functions are public. If adding a public function, review both package manifests.
 
+### Internal helper functions
+
+Some callers do not import the module inside `ForEach-Object -Parallel` runspaces. They copy only the function texts returned by `getAzAPICallFunctions` (`AzAPICall`, `createBearerToken`, `getJWTDetails`, `Logging`) and pass the configuration with `$using:`. Any other module function that `AzAPICall` calls would be "not recognized" there.
+
+Therefore:
+
+- `AzAPICall` calls internal helpers (`azAPICall*` functions, such as `azAPICallAddResponseToCollection`, `azAPICallGetNextPage`, `azAPICallThrottle`) only if they are listed in [getAzAPICallInternalFunctions](pwsh/module/dev/AzAPICall/functions/getAzAPICallInternalFunctions.ps1).
+- `initAzAPICall` stores their texts in `$AzAPICallConfiguration['AzAPICallInternalFunctions']`. At entry, `AzAPICall` defines any missing helper from there, in its own scope.
+- **When adding a helper, add it to that list**, keep it free of module-scope state, and add a test that runs it in a runspace with only the four function texts.
+- `azAPICallUtcNowTicks` is the only place the throttle logic reads the clock; tests replace it.
+
+### Error handler contract
+
+The built-in error handler (`AzAPICallErrorHandler` in [AzAPICallRuleSet.ps1](pwsh/module/dev/AzAPICall/functions/AzAPICallRuleSet.ps1)) takes no parameters. It runs in a child scope of `AzAPICall` and reads these variables from it:
+
+| Group | Variables |
+| --- | --- |
+| Request and response | `$uri`, `$method`, `$body`, `$currentTask`, `$targetEndpoint`, `$targetCluster`, `$listenOn`, `$validateAccess`, `$unhandledErrorAction` |
+| Result of the attempt | `$actualStatusCode`, `$actualStatusCodePhrase`, `$catchResult` (parsed error body, or the plain text), `$rawException`, `$retryAfterSeconds` (wait requested by the server, or `$null`) |
+| Retry state | `$tryCounter`, `$retryAuthorizationFailed` (limit), `$retryState` (per-call counters; the handler may update them), `$throttleSettings` |
+
+The handler must not sleep or request tokens itself. It returns one of:
+
+| Response | Effect in `AzAPICall` |
+| --- | --- |
+| `@{ action = 'retry'; retryAfterSeconds = <n> }` | Waits `<n>` seconds (capped at `maxWaitSeconds`), then retries. Add `throttled = $true` for throttling: the wait is shared per quota scope and counted against the throttle budget. |
+| `@{ action = 'refreshToken'; retryAfterSeconds = <n>; tokenRefreshLimit = <n> }` | Refreshes the token of the target endpoint (Kusto: the cluster) within the token-refresh budget, waits, retries. `tokenRefreshLimit` is optional. |
+| `@{ action = 'break' }` | Ends the call and returns the results collected so far. |
+| `@{ action = 'return'; returnVar = <value> }` | Ends the call and returns `<value>` (for example `'ResourceGroupNotFound'`). |
+| `@{ action = 'returnCollection' }` | Ends the call and returns the results collected so far. |
+
+Unhandled errors end in the handler itself: it logs and throws for `Stop`, or returns `break` for `Continue` and `ContinueQuiet`.
+
 ## How the build works
 
 This is a **packaging script**, not a compiler, test runner, or publisher. Stable and beta use the same development function sources, with separate manifests, loaders, and output directories.

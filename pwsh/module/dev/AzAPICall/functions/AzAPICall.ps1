@@ -204,6 +204,7 @@
         $actualStatusCodePhrase = $null
         $storageResponseXML = $null
         $retryAfterSeconds = $null
+        $targetCluster = $null
 
         if ($uri -notlike 'https://*') {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
