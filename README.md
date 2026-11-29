@@ -138,6 +138,7 @@ $results['groupCount'].Result
 | Request | Route |
 | --- | --- |
 | Microsoft Graph `v1.0` or `beta`, `GET`, `listenOn` `Value`, `Content`, `ContentProperties` or `StatusCode` | `$batch` envelopes (one API version per envelope) |
+| Azure Resource Manager `GET` on the global host (`listenOn` as above, not Azure Resource Graph), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
 | Everything else (other endpoints, other methods, `Headers`, `Raw`) | `AzAPICall`, one request at a time |
 
 A request that is the only one left in a round is also sent with `AzAPICall`. This includes the last pages of a long list: when other lists have finished, its remaining pages are fetched by `AzAPICall`'s normal paging.
@@ -149,11 +150,18 @@ A request that is the only one left in a round is also sent with `AzAPICall`. Th
 | `Result` | What `AzAPICall` returns for this request. |
 | `Outcome` | `Success`; `Returned` (the error handler returned a value, for example `Request_ResourceNotFound`); `Skipped` (`skipOnErrorCode`); `Failed` (unhandled error under `Continue`/`ContinueQuiet`, or a retry budget ran out); `Single` (sent with `AzAPICall`). |
 | `StatusCode`, `Error` | Last HTTP status of the request; error details (`StatusCode`, `Code`, `Message`, `Body`) when it was not successful. |
-| `Pages`, `Tries`, `Via` | Pages collected, attempts, and `GraphBatch` or `Single`. |
+| `Pages`, `Tries`, `Via` | Pages collected, attempts, and `GraphBatch`, `ARMBatch` or `Single`. |
 
 **Errors and retries** work per request as in `AzAPICall`: the same error rules, `Retry-After`, shared waits per quota and retry budgets (see [Throttling and retries](#throttling-and-retries)). With `-unhandledErrorAction Stop` (default), the first unhandled error throws and ends the call. Use `Continue` or `ContinueQuiet` (per call or per request) to get partial results and check `Outcome` and `Error`. If a whole envelope fails, its requests are sent one by one with `AzAPICall`; `-noFallback` marks them `Failed` instead.
 
-**Limits:** batching saves HTTP round trips, not quota: Microsoft Graph counts every request inside an envelope. When you run `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly: each runspace sends up to 20 requests per envelope.
+**ARM batching (`-enableARMBatch`, opt-in):** Azure Resource Manager has a `/batch` endpoint that the Azure portal uses but that is **not a documented API**, so it is off by default:
+
+- Only `GET` requests to the global ARM host (for example `https://management.azure.com`) are batched. Regional hosts are sent with `AzAPICall`, because one such URL makes ARM reject the whole envelope.
+- `-maxBatchSize` (default 20) can be raised up to 500 for ARM. Above 20, ARM answers asynchronously; AzAPICallBatch polls the result, but this is usually slower than several envelopes of 20.
+- If ARM envelopes fail twice in a row, ARM batching is switched off for the session (`$azAPICallConf['batchState']`, shared by all runspaces using the configuration) and ARM requests are sent with `AzAPICall`.
+- Each request still counts against the ARM limits of its subscription; a throttled subscription only delays its own requests.
+
+**Limits:** batching saves HTTP round trips, not quota: Microsoft Graph and ARM count every request inside an envelope. When you run `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly: each runspace sends up to 20 requests per envelope.
 
 **Tracking:** each envelope is one record in `$azAPICallConf['arrayAPICallTracking']`. Each request inside an envelope adds a record to `$azAPICallConf['arrayAPICallTrackingBatchItems']`, with the same properties plus `BatchItemId`, `BatchRound`, `BatchUri` and `Via`.
 
