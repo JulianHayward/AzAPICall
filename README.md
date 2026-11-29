@@ -15,6 +15,7 @@ AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer t
       - [Example for Microsoft Graph](#example-for-microsoft-graph)
       - [Example for Azure Resource Manager](#example-for-azure-resource-manager)
   - [Public functions](#public-functions)
+  - [AzAPICallBatch (beta)](#azapicallbatch-beta)
   - [Supported endpoints](#supported-endpoints)
   - [General Parameters](#general-parameters)
   - [AzAPICall Parameters](#azapicall-parameters)
@@ -109,6 +110,52 @@ $azAPICallConf = initAzAPICall
 createBearerToken -AzAPICallConfiguration $azapicallconf -targetEndPoint 'Storage'
 Write-Host 'here is the token:' $azAPICallConf['htBearerAccessToken'].Storage
 ```
+
+## AzAPICallBatch (beta)
+
+> Available in the **AzAPICallBeta** package only.
+
+`AzAPICallBatch` runs many requests in one call. Microsoft Graph GET requests are sent in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20. For every request you get what `AzAPICall` would return for it.
+
+```POWERSHELL
+$graph = $azAPICallConf['azAPIEndpointUrls'].MicrosoftGraph
+$requests = @(
+    @{ id = 'users'; uri = "$graph/v1.0/users?`$top=999&`$select=id,displayName" }
+    @{ id = 'groupCount'; uri = "$graph/v1.0/groups/`$count"; listenOn = 'Content'; consistencyLevel = 'eventual' }
+    foreach ($groupId in $groupIds) {
+        @{ id = $groupId; uri = "$graph/v1.0/groups/$groupId/transitiveMembers?`$select=id"; unhandledErrorAction = 'Continue' }
+    }
+)
+$results = AzAPICallBatch -requests $requests -AzAPICallConfiguration $azAPICallConf -currentTask 'Graph inventory'
+$results['users'].Result          # same as: AzAPICall -uri "$graph/v1.0/users?`$top=999&`$select=id,displayName" ...
+$results['groupCount'].Result
+```
+
+**Requests** are hashtables (or objects) with `id` (unique) and `uri` (absolute), plus any of `method`, `body`, `listenOn`, `consistencyLevel`, `noPaging`, `validateAccess`, `skipOnErrorCode`, `currentTask`, `unhandledErrorAction`, `caller` and `saResourceGroupName`, with the same meaning as for `AzAPICall`. All requests are validated before anything is sent.
+
+**Routes:**
+
+| Request | Route |
+| --- | --- |
+| Microsoft Graph `v1.0` or `beta`, `GET`, `listenOn` `Value`, `Content`, `ContentProperties` or `StatusCode` | `$batch` envelopes (one API version per envelope) |
+| Everything else (other endpoints, other methods, `Headers`, `Raw`) | `AzAPICall`, one request at a time |
+
+A request that is the only one left in a round is also sent with `AzAPICall`. This includes the last pages of a long list: when other lists have finished, its remaining pages are fetched by `AzAPICall`'s normal paging.
+
+**Result:** an ordered dictionary, keyed by `id` in input order. Each entry has:
+
+| Property | Meaning |
+| --- | --- |
+| `Result` | What `AzAPICall` returns for this request. |
+| `Outcome` | `Success`; `Returned` (the error handler returned a value, for example `Request_ResourceNotFound`); `Skipped` (`skipOnErrorCode`); `Failed` (unhandled error under `Continue`/`ContinueQuiet`, or a retry budget ran out); `Single` (sent with `AzAPICall`). |
+| `StatusCode`, `Error` | Last HTTP status of the request; error details (`StatusCode`, `Code`, `Message`, `Body`) when it was not successful. |
+| `Pages`, `Tries`, `Via` | Pages collected, attempts, and `GraphBatch` or `Single`. |
+
+**Errors and retries** work per request as in `AzAPICall`: the same error rules, `Retry-After`, shared waits per quota and retry budgets (see [Throttling and retries](#throttling-and-retries)). With `-unhandledErrorAction Stop` (default), the first unhandled error throws and ends the call. Use `Continue` or `ContinueQuiet` (per call or per request) to get partial results and check `Outcome` and `Error`. If a whole envelope fails, its requests are sent one by one with `AzAPICall`; `-noFallback` marks them `Failed` instead.
+
+**Limits:** batching saves HTTP round trips, not quota: Microsoft Graph counts every request inside an envelope. When you run `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly: each runspace sends up to 20 requests per envelope.
+
+**Tracking:** each envelope is one record in `$azAPICallConf['arrayAPICallTracking']`. Each request inside an envelope adds a record to `$azAPICallConf['arrayAPICallTrackingBatchItems']`, with the same properties plus `BatchItemId`, `BatchRound`, `BatchUri` and `Via`.
 
 ## Supported endpoints
 
