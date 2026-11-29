@@ -137,7 +137,13 @@
     $tryCounterUnexpectedError = 0
     $tryCounterConnectionRelatedError = 0
     $retryAuthorizationFailed = 5
-    #$retryAuthorizationFailedCounter = 0
+    #retry budgets for this invocation; a hashtable so the error handler (child scope) can update it
+    $retryState = @{
+        AuthorizationFailed = 0     #AuthorizationFailed retries; limit $retryAuthorizationFailed; kept across pages
+        TokenRefresh        = 0     #consecutive token refreshes; reset on success
+        Throttle            = 0     #consecutive throttled retries; reset on success
+        ThrottleWaitSeconds = 0.0   #cumulative throttle wait in this invocation
+    }
     $apiCallResultsCollection = [System.Collections.ArrayList]@()
     $initialUri = $uri
     $restartDueToDuplicateNextlinkCounter = 0
@@ -387,7 +393,7 @@
                 TryCounter                           = $tryCounter
                 TryCounterUnexpectedError            = $tryCounterUnexpectedError
                 TryCounterConnectionRelatedError     = $tryCounterConnectionRelatedError
-                RetryAuthorizationFailedCounter      = $retryAuthorizationFailedCounter
+                RetryAuthorizationFailedCounter      = $(if ($retryState.AuthorizationFailed) { $retryState.AuthorizationFailed } else { $null })
                 RestartDueToDuplicateNextlinkCounter = $restartDueToDuplicateNextlinkCounter
                 TimeStamp                            = $tstmp
                 Duration                             = $durationAPICall.TotalSeconds
@@ -427,6 +433,10 @@
                         if ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
                             if ($AzAPICallErrorHandlerResponse.action -eq 'retry') {
                                 debugAzAPICall -debugMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - retry"
+                                #the error handler returns the delay instead of sleeping itself
+                                if ($AzAPICallErrorHandlerResponse.retryAfterSeconds -gt 0) {
+                                    Start-Sleep -Milliseconds ([int]([double]$AzAPICallErrorHandlerResponse.retryAfterSeconds * 1000))
+                                }
                             }
                             if ($AzAPICallErrorHandlerResponse.action -eq 'break') {
                                 break

@@ -239,8 +239,9 @@ function AzAPICallErrorHandler {
             return $response
         }
         else {
-            $script:retryAuthorizationFailedCounter++
-            if ($retryAuthorizationFailedCounter -gt $retryAuthorizationFailed) {
+            #per-invocation budget ($retryState is owned by the caller: AzAPICall)
+            $retryState.AuthorizationFailed++
+            if ($retryState.AuthorizationFailed -gt $retryAuthorizationFailed) {
                 if ($unhandledErrorAction -ne 'ContinueQuiet') {
                     Logging -preventWriteOutput $true -logMessage '- - - - - - - - - - - - - - - - - - - - '
                     Logging -preventWriteOutput $true -logMessage "!1348780b Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository) and provide the following dump" -logMessageForegroundColor 'Yellow'
@@ -250,25 +251,24 @@ function AzAPICallErrorHandler {
                         Logging -preventWriteOutput $true -logMessage "$($htParameter):$($AzApiCallConfiguration['htParameters'].($htParameter))"
                     }
                 }
-                $script:retryAuthorizationFailedCounter = $null
                 #Throw 'Error: check the last console output for details'
                 $exitMsg = 'AzAPICall: exit'
             }
             else {
                 $doRetry = $true
-                if ($retryAuthorizationFailedCounter -gt 2) {
+                if ($retryState.AuthorizationFailed -gt 2) {
                     $sleepSecondsAuthorizationFailed = 5
-                    if ($retryAuthorizationFailedCounter -gt 3) {
+                    if ($retryState.AuthorizationFailed -gt 3) {
                         $sleepSecondsAuthorizationFailed = 10
                     }
-                    Start-Sleep -Seconds $sleepSecondsAuthorizationFailed
                     $response = @{
-                        action = 'retry' #break or return or returnCollection or retry
+                        action            = 'retry' #break or return or returnCollection or retry
+                        retryAfterSeconds = $sleepSecondsAuthorizationFailed
                     }
                     return $response
                 }
 
-                Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: not reasonable, retry #$retryAuthorizationFailedCounter of $retryAuthorizationFailed"
+                Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: not reasonable, retry #$($retryState.AuthorizationFailed) of $retryAuthorizationFailed"
                 $response = @{
                     action = 'retry' #break or return or returnCollection or retry
                 }
