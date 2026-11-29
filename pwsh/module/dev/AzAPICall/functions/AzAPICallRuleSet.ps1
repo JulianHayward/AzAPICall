@@ -211,9 +211,9 @@ function AzAPICallErrorHandler {
     elseif ($catchResult.error.message -like '*The offer MS-AZR-0110P is not supported*') {
         Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: seems we´re hitting a malicious endpoint .. try again in $tryCounter second(s)"
         $doRetry = $true
-        Start-Sleep -Seconds $tryCounter
         $response = @{
-            action = 'retry' #break or return or returnCollection or retry
+            action            = 'retry' #break or return or returnCollection or retry
+            retryAfterSeconds = $tryCounter #AzAPICall waits
         }
         return $response
     }
@@ -442,9 +442,9 @@ function AzAPICallErrorHandler {
         else {
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: sleeping $($sleepSec) seconds"
             $doRetry = $true
-            Start-Sleep -Seconds $sleepSec
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'retry' #break or return or returnCollection or retry
+                retryAfterSeconds = $sleepSec #AzAPICall waits
             }
             return $response
         }
@@ -631,9 +631,9 @@ function AzAPICallErrorHandler {
         else {
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: sleeping $($sleepSec) seconds"
             $doRetry = $true
-            Start-Sleep -Seconds $sleepSec
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'retry' #break or return or returnCollection or retry
+                retryAfterSeconds = $sleepSec #AzAPICall waits
             }
             return $response
         }
@@ -747,9 +747,9 @@ function AzAPICallErrorHandler {
                 $sleepSec = @(3, 7, 12, 20, 30, 45, 60)[$tryCounter]
                 Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - (plain : $catchResult) - AzAPICall: try again in $sleepSec second(s)"
                 $doRetry = $true
-                Start-Sleep -Seconds $sleepSec
                 $response = @{
-                    action = 'retry' #break or return or returnCollection or retry
+                    action            = 'retry' #break or return or returnCollection or retry
+                    retryAfterSeconds = $sleepSec #AzAPICall waits
                 }
                 return $response
             }
@@ -758,9 +758,9 @@ function AzAPICallErrorHandler {
             $sleepSec = @(3, 7, 12, 20, 30, 45, 60)[$tryCounter]
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - (plain : $catchResult) - AzAPICall: try again in $sleepSec second(s)"
             $doRetry = $true
-            Start-Sleep -Seconds $sleepSec
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'retry' #break or return or returnCollection or retry
+                retryAfterSeconds = $sleepSec #AzAPICall waits
             }
             return $response
         }
