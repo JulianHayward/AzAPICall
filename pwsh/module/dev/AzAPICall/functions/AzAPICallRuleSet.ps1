@@ -33,11 +33,15 @@ function AzAPICallErrorHandler {
             $exitMsg = "AzAPICall: exit (after $maxTries tries)"
         }
         else {
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: try again in $tryCounter second(s)"
+            $sleepSeconds = $tryCounter
+            if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSeconds) {
+                $sleepSeconds = $retryAfterSeconds
+            }
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: try again in $sleepSeconds second(s)"
             $doRetry = $true
-            Start-Sleep -Seconds $tryCounter
             $response = @{
-                action = 'retry' #break or return or returnCollection or retry
+                action            = 'retry' #break or return or returnCollection or retry
+                retryAfterSeconds = $sleepSeconds
             }
             return $response
         }
@@ -506,47 +510,40 @@ function AzAPICallErrorHandler {
         $actualStatusCode -eq 429
     ) {
         $doRetry = $true
+        #estimated wait (pre-2.0.0 formulas); used when the response carries no Retry-After or honourRetryAfter is off
         $sleepSeconds = 10
         if ($actualStatusCode -eq 429 -and $catchResult.error.code -eq 'OperationNotAllowed') {
             $sleepSeconds = ($sleepSeconds + $tryCounter)
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! (08c926e7) sleeping $sleepSeconds seconds"
-            Write-Host $($catchResult | ConvertTo-Json -Depth 99) -ForegroundColor DarkGreen
-            Start-Sleep -Seconds $sleepSeconds
-            $response = @{
-                action = 'retry' #break or return or returnCollection or retry
-            }
-            return $response
+            $throttleRuleId = '08c926e7'
         }
-        if ($catchResult.error.code -eq '429' -or $catchResult.error.code -eq 429 -or $actualStatusCode -eq 429) {
+        elseif ($catchResult.error.code -eq '429' -or $catchResult.error.code -eq 429 -or $actualStatusCode -eq 429) {
             if ($catchResult.error.message -like '*60 seconds*') {
                 $sleepSeconds = (60 + $tryCounter)
             }
             else {
                 $sleepSeconds = ($sleepSeconds + ($tryCounter * 10))
             }
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! (83f5e825) sleeping $sleepSeconds seconds"
-            Start-Sleep -Seconds $sleepSeconds
-            $response = @{
-                action = 'retry' #break or return or returnCollection or retry
-            }
-            return $response
+            $throttleRuleId = '83f5e825'
         }
-        if ($catchResult.error.code -eq 'ResourceRequestsThrottled' -or $catchResult.error.code -eq 'RateLimiting' -or $catchResult.code -eq 'TooManyRequests') {
-            $sleepSeconds = 4
-            $sleepSeconds = ($sleepSeconds + ($tryCounter * 5))
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! (1cc3d413) sleeping $sleepSeconds seconds"
-            Start-Sleep -Seconds $sleepSeconds
-            $response = @{
-                action = 'retry' #break or return or returnCollection or retry
-            }
-            return $response
+        elseif ($catchResult.error.code -eq 'ResourceRequestsThrottled' -or $catchResult.error.code -eq 'RateLimiting' -or $catchResult.code -eq 'TooManyRequests') {
+            $sleepSeconds = (4 + ($tryCounter * 5))
+            $throttleRuleId = '1cc3d413'
         }
-
-        $sleepSeconds = ($sleepSeconds + $tryCounter)
-        Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! (2b0e9fba) sleeping $sleepSeconds seconds"
-        Start-Sleep -Seconds $sleepSeconds
+        else {
+            $sleepSeconds = ($sleepSeconds + $tryCounter)
+            $throttleRuleId = '2b0e9fba'
+        }
+        $sleepSource = 'estimated'
+        if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds) {
+            $sleepSeconds = $retryAfterSeconds
+            $sleepSource = 'Retry-After'
+        }
+        Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: throttled! ($throttleRuleId) sleeping $sleepSeconds seconds ($sleepSource)"
+        #AzAPICall waits (and shares the wait with other calls on the same quota)
         $response = @{
-            action = 'retry' #break or return or returnCollection or retry
+            action            = 'retry' #break or return or returnCollection or retry
+            retryAfterSeconds = $sleepSeconds
+            throttled         = $true
         }
         return $response
     }
