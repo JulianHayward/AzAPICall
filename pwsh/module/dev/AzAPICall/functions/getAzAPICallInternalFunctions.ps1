@@ -5,6 +5,9 @@ function getAzAPICallInternalFunctions {
         'azAPICallUnroll'
         'azAPICallAddResponseToCollection'
         'azAPICallGetNextPage'
+        'azAPICallGetRetryAfterSeconds'
+        'azAPICallGetThrottleScope'
+        'azAPICallThrottle'
         'azAPICallUtcNowTicks'
     )
     $internalFunctions = @{}
