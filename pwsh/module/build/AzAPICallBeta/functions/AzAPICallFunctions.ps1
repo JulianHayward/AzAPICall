@@ -228,7 +228,9 @@ function AzAPICall {
         $retryAfterSeconds = $null
         $targetCluster = $null
 
-        if ($uri -notlike 'https://*') {
+        #an invalid uri (for example an empty host) can never succeed: stop instead of retrying it as a response-less error
+        $parsedUri = $null
+        if ($uri -notlike 'https://*' -or -not [uri]::TryCreate($uri, [System.UriKind]::Absolute, [ref]$parsedUri)) {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
             throw "Error - check uri: '$uri'"
         }
@@ -1016,7 +1018,8 @@ function AzAPICallBatch {
         if ($fields['id'] -isnot [string]) { throw "Error - AzAPICallBatch: $requestLabel has an id of type [$($fields['id'].GetType().Name)]; ids must be strings (the result is indexed by id)" }
         $id = [string]$fields['id']
         if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$id'" }
-        if ([string]$fields['uri'] -notlike 'https://*') { throw "Error - AzAPICallBatch: request '$id' needs an absolute https uri (got: '$($fields['uri'])')" }
+        $parsedUri = $null
+        if ([string]$fields['uri'] -notlike 'https://*' -or -not [uri]::TryCreate([string]$fields['uri'], [System.UriKind]::Absolute, [ref]$parsedUri)) { throw "Error - AzAPICallBatch: request '$id' needs a valid absolute https uri (got: '$($fields['uri'])')" }
         #a host AzAPICall does not know would make AzAPICall throw later, after other requests (also writes) ran
         try { $null = azAPICallGetTargetEndpoint -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration }
         catch { throw "Error - AzAPICallBatch: request '$id' - $($_.Exception.Message)" }
