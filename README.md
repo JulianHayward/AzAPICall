@@ -137,11 +137,14 @@ $results['groupCount'].Result
 | Request | Route |
 | --- | --- |
 | Microsoft Graph `v1.0` or `beta`, `GET`, `listenOn` `Value`, `Content`, `ContentProperties` or `StatusCode` | `$batch` envelopes (one API version per envelope) |
+| Microsoft Graph read-only actions: `POST` with a body to `.../getByIds`, `.../getMemberGroups`, `.../getMemberObjects`, `.../checkMemberGroups` or `.../checkMemberObjects` (also with the `microsoft.graph.` prefix; `listenOn` as above) | `$batch` envelopes |
 | Azure Resource Manager `GET` on the global host (`listenOn` as above), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
 | Azure Resource Graph queries (`POST` with a body to `{ARM}/providers/Microsoft.ResourceGraph/resources`), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
-| Everything else (other endpoints, other methods, `Headers`, `Raw`) | `AzAPICall`, one request at a time |
+| Everything else: other endpoints, `Headers`, `Raw`, and **every other `POST`, `PUT`, `PATCH` and `DELETE`** | `AzAPICall`, one request at a time |
 
 A request that is the only one left in a round is also sent with `AzAPICall`. This includes the last pages of a long list: when other lists have finished, its remaining pages are fetched by `AzAPICall`'s normal paging.
+
+**Writes are never batched.** Only reads go into envelopes, because a failed envelope's requests are sent again one by one, and a write could then run twice. A request that changes something (for example creating a user, adding a group member, or a policy assignment `PUT`) is sent exactly once with `AzAPICall`, with its usual retries, and shows `Via` `Single`. You can mix writes and reads in one `AzAPICallBatch` call; the order in which requests run is not guaranteed, so send writes that depend on each other in separate calls.
 
 **Result:** an ordered dictionary, keyed by `id` in input order. Each entry has:
 

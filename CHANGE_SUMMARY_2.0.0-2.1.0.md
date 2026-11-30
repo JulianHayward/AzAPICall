@@ -6,12 +6,13 @@
 
 `AzAPICallBatch` runs many requests in one call and returns, for every request, what `AzAPICall` would return for it. See README, "AzAPICallBatch".
 
-- **Microsoft Graph:** `GET` requests to `v1.0` and `beta` travel in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20 requests, one API version per envelope.
+- **Microsoft Graph:** `GET` requests to `v1.0` and `beta` travel in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20 requests, one API version per envelope. So do the read-only actions `getByIds`, `getMemberGroups`, `getMemberObjects`, `checkMemberGroups` and `checkMemberObjects` (`POST` with a body, embedded in the envelope as is).
+- **Writes are never batched:** every other `POST`, and every `PUT`, `PATCH` and `DELETE`, is sent exactly once with `AzAPICall`, never in an envelope. This way, falling back to single calls after a failed envelope cannot run a write twice.
 - **Azure Resource Manager (opt-in, `-enableARMBatch`):** `GET` requests and Azure Resource Graph queries to the global ARM host travel in ARM `/batch` envelopes. ARM `/batch` is used by the Azure portal but is **not a documented API**:
   - Only the configured global host is used; regional hosts would make ARM reject the whole envelope.
   - Asynchronous results (`202`, more than 20 requests per envelope) are polled.
   - Two failed envelopes in a row switch ARM batching off for the session (`$azAPICallConf['batchState']`).
-- **Everything else** (other endpoints, other methods, `listenOn Headers` and `Raw`), and a request left alone in a round, is sent with `AzAPICall`.
+- **Everything else** (other endpoints, `listenOn Headers` and `Raw`), and a request left alone in a round, is sent with `AzAPICall`.
 - **Per request, the same behaviour as `AzAPICall`:** output shape, paging (next pages of several lists travel together), error rules, `Retry-After`, shared waits per quota, retry budgets, token refresh, `skipOnErrorCode`, `listenOn StatusCode`, and `unhandledErrorAction`.
   - With `Stop` (default), the first unhandled error throws.
   - With `Continue` or `ContinueQuiet`, each result carries `Outcome` (`Success`, `Returned`, `Skipped`, `Failed`, `Single`) and `Error`.
@@ -24,6 +25,7 @@ Measured live (read-only requests, results identical to one `AzAPICall` per requ
 | Requests | One `AzAPICall` each | `AzAPICallBatch` |
 | --- | --- | --- |
 | 48 Microsoft Graph requests (lists, counts, single objects, errors) | 9.3 s, 66 HTTP calls | 3.6 s, 18 HTTP calls |
+| 50 Microsoft Graph read-only actions (`getMemberGroups`, `checkMemberGroups`, `getMemberObjects`, `getByIds`, errors) | 7.8 s, 50 HTTP calls | 1.4 s, 4 HTTP calls |
 | 55 ARM requests over 17 subscriptions (`-enableARMBatch`) | 21.1 s, 55 HTTP calls | 3.5 s, 4 HTTP calls |
 | 42 Azure Resource Graph queries (`-enableARMBatch`) | 25.5 s, 58 HTTP calls | 25.3 s, 16 HTTP calls (the Resource Graph quota sets the pace) |
 

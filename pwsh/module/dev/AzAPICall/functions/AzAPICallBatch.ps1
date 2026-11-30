@@ -1,13 +1,15 @@
 function AzAPICallBatch {
     <#
     .SYNOPSIS
-    Runs many AzAPICall requests in one call; Microsoft Graph GET requests travel in $batch envelopes (up to 20 per envelope).
+    Runs many AzAPICall requests in one call; Microsoft Graph requests travel in $batch envelopes (up to 20 per envelope).
 
     .DESCRIPTION
-    Returns, per request, what AzAPICall would return for it. Microsoft Graph GET requests (v1.0 and beta; listenOn Value,
-    Content, ContentProperties or StatusCode) are sent in $batch envelopes; items are shaped, paged, retried and
-    error-handled like AzAPICall does. All other requests, and Graph requests that cannot be batched, are sent with
-    AzAPICall one by one (route 'Single'). A batch saves HTTP round trips; each item still counts against Graph limits.
+    Returns, per request, what AzAPICall would return for it. Microsoft Graph GET requests and read-only Graph actions
+    (POST with a body to getByIds, getMemberGroups, getMemberObjects, checkMemberGroups, checkMemberObjects; v1.0 and
+    beta; listenOn Value, Content, ContentProperties or StatusCode) are sent in $batch envelopes; items are shaped,
+    paged, retried and error-handled like AzAPICall does. All other requests, including every other POST, PUT, PATCH
+    and DELETE, are sent once with AzAPICall (route 'Single'), never in an envelope. A batch saves HTTP round trips;
+    each item still counts against the service's limits.
 
     .PARAMETER requests
     Hashtables or objects with: id (required, unique), uri (required, absolute https), and optionally method, body,
@@ -23,7 +25,7 @@ function AzAPICallBatch {
     ARM answer asynchronously (polled; slower in practice), so 20 is the default.
 
     .PARAMETER enableARMBatch
-    Also send Azure Resource Manager GET requests (global host only, not Azure Resource Graph) in ARM /batch envelopes.
+    Also send Azure Resource Manager GET requests and Azure Resource Graph queries (global host only) in ARM /batch envelopes.
     ARM /batch is not a documented API: if envelopes fail twice in a row, ARM batching is switched off for the
     session ($AzAPICallConfiguration['batchState']) and ARM requests are sent with AzAPICall one by one.
 
@@ -121,6 +123,10 @@ function AzAPICallBatch {
     #item records (created by initAzAPICall); envelopes are tracked by AzAPICall in arrayAPICallTracking
     $batchItemTracking = $AzAPICallConfiguration['arrayAPICallTrackingBatchItems']
     $batchableListenOn = @('Value', 'Content', 'ContentProperties', 'StatusCode')
+    #Microsoft Graph POST actions that only read (safe to resend): the only POSTs that travel in Graph $batch envelopes.
+    #Any other POST, and every PUT, PATCH and DELETE, is sent once with AzAPICall (route 'Single'), never in an envelope.
+    $graphReadOnlyActions = @('getByIds', 'getMemberGroups', 'getMemberObjects', 'checkMemberGroups', 'checkMemberObjects')
+    $graphReadOnlyActionPattern = "^$([regex]::Escape([string]$graphUrl))/(v1\.0|beta)/[^?#]*/(microsoft\.graph\.)?($($graphReadOnlyActions -join '|'))(\?.*)?$"
 
     #region validate input (nothing is sent before every request is valid)
     $knownFields = @('id', 'uri', 'method', 'body', 'listenOn', 'consistencyLevel', 'noPaging', 'validateAccess', 'skipOnErrorCode', 'currentTask', 'unhandledErrorAction', 'caller', 'saResourceGroupName')
@@ -153,12 +159,20 @@ function AzAPICallBatch {
             catch { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
         }
 
+        $itemMethod = if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' }
+        $isResourceGraph = [bool]($armUrl -and [string]$fields['uri'] -like "$armUrl/providers/Microsoft.ResourceGraph/*")
+        $isGraphReadOnlyPost = [bool]($graphUrl -and $itemMethod -eq 'POST' -and $fields['body'] -and [string]$fields['uri'] -match $graphReadOnlyActionPattern)
+        if ($itemMethod -ne 'GET' -and -not $isResourceGraph -and -not $isGraphReadOnlyPost) {
+            debugAzAPICallBatch -debugMessage "[$id] $itemMethod is sent once with AzAPICall (only GET, Azure Resource Graph queries and read-only Microsoft Graph actions travel in envelopes)"
+        }
+
         $workItem = @{
             Id                    = $id
             OriginalUri           = [string]$fields['uri']
             Uri                   = [string]$fields['uri']
-            IsResourceGraph       = [bool]($armUrl -and [string]$fields['uri'] -like "$armUrl/providers/Microsoft.ResourceGraph/*")
-            Method                = $(if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' })
+            IsResourceGraph       = $isResourceGraph
+            IsGraphReadOnlyPost   = $isGraphReadOnlyPost
+            Method                = $itemMethod
             Body                  = $fields['body']
             ListenOn              = $itemListenOn
             ConsistencyLevel      = $fields['consistencyLevel']
@@ -212,7 +226,13 @@ function AzAPICallBatch {
             if ($armBatchAvailable -and $workItem.Method -eq 'POST' -and $workItem.Body) { return 'ARMBatch' }
             return 'Single'
         }
+        if ($workItem.IsGraphReadOnlyPost) {
+            #read-only Microsoft Graph action (POST with a body); the action decides, also for its next pages
+            if ($workItem.Uri -match "^$([regex]::Escape($graphUrl))/(v1\.0|beta)/") { return "GraphBatch:$($Matches[1])" }
+            return 'Single'
+        }
         if ($workItem.Method -ne 'GET' -or $workItem.Body) {
+            #writes and other non-GET requests: sent once with AzAPICall, never in an envelope
             return 'Single'
         }
         if ($graphUrl -and $workItem.Uri -match "^$([regex]::Escape($graphUrl))/(v1\.0|beta)(/.*)$") {
@@ -627,15 +647,23 @@ function AzAPICallBatch {
         $itemsByKey = getEnvelopeKeys -chunk $chunk
         $envelopeRequests = foreach ($key in ($itemsByKey.Keys | Sort-Object { [int]$_ })) {
             $workItem = $itemsByKey[$key]
-            $envelopeRequest = [ordered]@{ id = $key; method = 'GET'; url = $workItem.Uri.Substring($versionRoot.Length) }
-            if ($workItem.ConsistencyLevel) { $envelopeRequest.headers = @{ ConsistencyLevel = $workItem.ConsistencyLevel } }
-            $envelopeRequest
+            $envelopeRequest = [ordered]@{ id = $key; method = $workItem.Method; url = $workItem.Uri.Substring($versionRoot.Length) }
+            $itemHeaders = [ordered]@{}
+            if ($workItem.ConsistencyLevel) { $itemHeaders.ConsistencyLevel = $workItem.ConsistencyLevel }
+            if ($workItem.Body) { $itemHeaders.'Content-Type' = 'application/json' }
+            if ($itemHeaders.Count -gt 0) { $envelopeRequest.headers = $itemHeaders }
+            $requestJson = $envelopeRequest | ConvertTo-Json -Depth 5 -Compress
+            if ($workItem.Body) {
+                #the caller's JSON body is embedded as is (no ConvertFrom-Json/ConvertTo-Json round trip that could change values)
+                $requestJson = $requestJson.Substring(0, $requestJson.Length - 1) + ',"body":' + ([string]$workItem.Body).Trim() + '}'
+            }
+            $requestJson
         }
         $envelopeCall = @{
             AzAPICallConfiguration = $AzAPICallConfiguration
             uri                    = "$versionRoot/`$batch"
             method                 = 'POST'
-            body                   = (@{ requests = @($envelopeRequests) } | ConvertTo-Json -Depth 5 -Compress)
+            body                   = '{"requests":[' + (@($envelopeRequests) -join ',') + ']}'
             listenOn               = 'Content'
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
