@@ -228,7 +228,9 @@ function AzAPICall {
         $retryAfterSeconds = $null
         $targetCluster = $null
 
-        if ($uri -notlike 'https://*') {
+        #an invalid uri (for example an empty host) can never succeed: stop instead of retrying it as a response-less error
+        $parsedUri = $null
+        if ($uri -notlike 'https://*' -or -not [uri]::TryCreate($uri, [System.UriKind]::Absolute, [ref]$parsedUri)) {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
             throw "Error - check uri: '$uri'"
         }

@@ -45,6 +45,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 ## Fixes
 
 - **503 and 504 with an unknown error code are retried for reads:** a 503 or 504 whose JSON error body had a code that no rule knows was an unhandled error. It is now retried like a 500, but only for reads: `GET`, `HEAD`, and the `POST`s that only read (Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions, `metrics:getBatch`). A write could run twice if sent again (for example a Logs Ingestion `POST`), so it is not retried. Errors without a body, or with a body that is not JSON, are retried as before (any method).
+- **An invalid URI stops at once:** a URI that cannot be parsed (for example an empty host, `https://.metrics.monitor.azure.com/...`) failed inside `Invoke-WebRequest` without an HTTP response and was therefore retried up to 6 times, with waits of up to about a minute in total (since 2.0.0). `AzAPICall` now throws "Error - check uri" at once, as it does for a URI that does not start with `https://`, whatever `unhandledErrorAction` is. `AzAPICallBatch` rejects such a request during validation, before anything is sent.
 - **Storage `NextMarker` pagination (backlog finding 5):** Storage XML listings stopped after the first page.
   - `AzAPICall` now sets the `marker` query parameter (URL-encoded once, replacing an existing one, other parameters kept).
   - It continues until `NextMarker` is empty, also across pages without entries.
@@ -67,7 +68,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 
 - **`getAzAPICallFunctions`** returns a fifth key, `funcAzAPICallBatch`.
 - **Use a configuration created by `initAzAPICall` 2.1.0.** Inside the imported module, a configuration created by 2.0.0 still works. In a runspace that only has the function texts, `AzAPICall` 2.1.0 needs a 2.1.0 configuration; it stops with "AzAPICall internal functions are missing" otherwise.
-- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the fixes above: Storage `NextMarker` paging (including its return shape), the throttle scope of `summarize`, token log lines with `-WriteMethod Output`, and the error handling of `Getting Resource Properties*` tasks (verified against recorded 2.0.0 results and 62 further scenarios).
+- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the fixes above: Storage `NextMarker` paging (including its return shape), the throttle scope of `summarize`, token log lines with `-WriteMethod Output`, invalid URIs, and the error handling of `Getting Resource Properties*` tasks (verified against recorded 2.0.0 results and 62 further scenarios).
 
 ## Backlog
 

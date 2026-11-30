@@ -133,6 +133,7 @@ $results['groupCount'].Result
 **Requests** are hashtables (or objects) with `id` and `uri` (absolute), plus any of `method`, `body`, `listenOn`, `consistencyLevel`, `noPaging`, `validateAccess`, `skipOnErrorCode`, `currentTask`, `unhandledErrorAction`, `caller` and `saResourceGroupName`, with the same meaning as for `AzAPICall`. All requests are validated before anything is sent:
 
 - `id` must be a unique **string**, because the result is indexed by it (`$results['1']`). A number is rejected: `$results[1]` on an ordered dictionary would select by position.
+- `uri` must be a valid absolute `https://` URI; a URI that cannot be parsed (for example an empty host) is rejected.
 - A `body` must be JSON when the request can travel in an envelope (the read-only actions and Azure Resource Graph queries below). Other bodies are passed to `AzAPICall` unchanged.
 
 **Routes:**
