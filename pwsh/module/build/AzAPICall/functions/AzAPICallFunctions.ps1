@@ -1906,6 +1906,8 @@ function azAPICallGetThrottleScope {
         $operation = 'W'
         if ($Method -in @('GET', 'HEAD')) { $operation = 'R' }
         elseif ($Method -eq 'DELETE') { $operation = 'D' }
+        #POST actions that ARM counts as reads (x-ms-ratelimit-remaining-subscription-reads, measured live)
+        elseif ($path -like '*/providers/Microsoft.PolicyInsights/policyStates/latest/summarize') { $operation = 'R' }
         if ($path -match '^/subscriptions/([^/]+)') { return "ARM:$($Matches[1].ToLower()):$operation" }
         return "ARM:tenant:$operation"
     }
