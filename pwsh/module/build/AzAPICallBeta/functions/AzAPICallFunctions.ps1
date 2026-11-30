@@ -109,7 +109,7 @@ function AzAPICall {
         #internal (AzAPICallBatch): filled with how the call ended (Outcome, StatusCode, Tries, Pages, ErrorBody, Reason)
         [Parameter(DontShow)]
         [hashtable]
-        $callInfo
+        $internalCallInfo
     )
 
     #internal helper functions: defined in the module; in a runspace that only has the AzAPICall function text
@@ -186,19 +186,19 @@ function AzAPICall {
     $initialUri = $uri
     #internal (AzAPICallBatch): how this call ended; Outcome Success, Returned (a value returned instead of the
     #result), Skipped (skipOnErrorCode) or Failed (unhandled error under Continue/ContinueQuiet, or a budget ran out)
-    if ($null -ne $callInfo) {
-        $callInfo.Outcome = $null
-        $callInfo.StatusCode = $null
-        $callInfo.Tries = 0
-        $callInfo.Pages = 0
-        $callInfo.ErrorBody = $null
-        $callInfo.Reason = $null
+    if ($null -ne $internalCallInfo) {
+        $internalCallInfo.Outcome = $null
+        $internalCallInfo.StatusCode = $null
+        $internalCallInfo.Tries = 0
+        $internalCallInfo.Pages = 0
+        $internalCallInfo.ErrorBody = $null
+        $internalCallInfo.Reason = $null
     }
     function setCallInfo {
         param ([Parameter(Mandatory)][string]$outcome, [string]$reason)
-        if ($null -ne $callInfo) {
-            $callInfo.Outcome = $outcome
-            if ($reason) { $callInfo.Reason = $reason }
+        if ($null -ne $internalCallInfo) {
+            $internalCallInfo.Outcome = $outcome
+            if ($reason) { $internalCallInfo.Reason = $reason }
         }
     }
     $restartDueToDuplicateNextlinkCounter = 0
@@ -239,18 +239,18 @@ function AzAPICall {
         if ($targetEndpoint -eq 'Kusto') {
             $targetCluster = "$($uriSplitted[0])//$($uriSplitted[2])"
             if (-not $AzAPICallConfiguration['htBearerAccessToken'].($targetCluster)) {
-                createBearerToken -targetEndPoint $targetEndpoint -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
+                $null = createBearerToken -targetEndPoint $targetEndpoint -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
             }
         }
         else {
             if ($targetEndPoint -like 'ARM*' -and $targetEndPoint -ne 'ARM') {
                 if (-not $AzAPICallConfiguration['htBearerAccessToken'].ARM) {
-                    createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
+                    $null = createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
                 }
             }
             else {
                 if (-not $AzAPICallConfiguration['htBearerAccessToken'].($targetEndpoint)) {
-                    createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                    $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                 }
             }
         }
@@ -378,7 +378,7 @@ function AzAPICall {
                             }
                         }
                         Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - try #$tryCounter; returned: (StatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))) '$($catchResult.error.code)' | '$($catchResult.error.message)' - requesting new bearer token ($targetEndpoint)"
-                        createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                        $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                         Start-Sleep -Seconds 2
                         $saTokenRefreshed = $true
                         $notTryCounter = $true
@@ -435,11 +435,11 @@ function AzAPICall {
 
         #API Call Tracking
         $tstmp = (Get-Date -Format 'yyyyMMddHHmmssms')
-        if ($null -ne $callInfo) {
+        if ($null -ne $internalCallInfo) {
             #internal (AzAPICallBatch): last status, attempts and error body of this call
-            $callInfo.StatusCode = $actualStatusCode
-            $callInfo.Tries = $tryCounter
-            $callInfo.ErrorBody = $(if ($actualStatusCode -in 200..204) { $null } else { $catchResult })
+            $internalCallInfo.StatusCode = $actualStatusCode
+            $internalCallInfo.Tries = $tryCounter
+            $internalCallInfo.ErrorBody = $(if ($actualStatusCode -in 200..204) { $null } else { $catchResult })
         }
         $null = $AzApiCallConfiguration['arrayAPICallTracking'].Add([PSCustomObject]@{
                 CurrentTask                          = $currentTask
@@ -508,13 +508,13 @@ function AzAPICall {
                                 Start-Sleep -Milliseconds ([int]([double]$AzAPICallErrorHandlerResponse.retryAfterSeconds * 1000))
                             }
                             if ($targetEndpoint -eq 'Kusto') {
-                                createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
+                                $null = createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
                             }
                             elseif ($targetEndpoint -like 'ARM*') {
-                                createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
+                                $null = createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
                             }
                             else {
-                                createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                                $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                             }
                         }
                         elseif ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
@@ -659,7 +659,7 @@ function AzAPICall {
                         isResourceGraph = ($uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*")
                     }
                     debugAzAPICall -debugMessage (azAPICallAddResponseToCollection @addResponseSplat)
-                    if ($null -ne $callInfo) { $callInfo.Pages++ }
+                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages++ }
 
                     $isMore = $false
                     if (-not $noPaging) {
@@ -683,6 +683,7 @@ function AzAPICall {
                                     debugAzAPICall -debugMessage "skipTokenLog: `$skipToken: $($nextPage.skipToken) is equal to previous skipToken"
                                     debugAzAPICall -debugMessage 'skipTokenLog: re-starting'
                                     $apiCallResultsCollection = [System.Collections.ArrayList]@()
+                                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages = 0 }
                                 }
                             }
                             if ($null -ne $nextPage.body) {
@@ -709,6 +710,7 @@ function AzAPICall {
                                     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: re-starting (#$($restartDueToDuplicateNextlinkCounter)) '$currentTask'"
                                     $apiCallResultsCollection = [System.Collections.ArrayList]@()
                                     $uri = $initialUri
+                                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages = 0 }
                                     Start-Sleep -Seconds 10
                                 }
                             }
@@ -792,7 +794,7 @@ function AzAPICall {
         ($actualStatusCode -in 200..204 -and -not $isMore ) -or
         ($Method -eq 'HEAD' -and $actualStatusCode -eq 404)
     )
-    if ($null -ne $callInfo -and -not $callInfo.Outcome) { $callInfo.Outcome = 'Success' }
+    if ($null -ne $internalCallInfo -and -not $internalCallInfo.Outcome) { $internalCallInfo.Outcome = 'Success' }
     azAPICallUnroll -collection $apiCallResultsCollection
 }
 function azAPICallAddResponseToCollection {
@@ -868,7 +870,8 @@ function AzAPICallBatch {
     each item still counts against the service's limits.
 
     .PARAMETER requests
-    Hashtables or objects with: id (required, unique), uri (required, absolute https), and optionally method, body,
+    Hashtables or objects with: id (required, unique string; the result is indexed by it), uri (required, absolute https),
+    and optionally method, body (must be JSON for requests that can travel in an envelope),
     listenOn, consistencyLevel, noPaging, validateAccess, skipOnErrorCode, currentTask, unhandledErrorAction, caller,
     saResourceGroupName (same meaning as the AzAPICall parameters).
 
@@ -895,7 +898,9 @@ function AzAPICallBatch {
     Ordered dictionary in input order: id -> [PSCustomObject]@{ Id; Uri; Result; Outcome; StatusCode; Error; Pages; Tries; Via }
     Result is what AzAPICall returns. Outcome: Success, Returned (error handler returned a value), Skipped (skipOnErrorCode),
     Failed (unhandled error under Continue/ContinueQuiet, or a retry budget ran out); also for requests sent with
-    AzAPICall (Via 'Single'). Error is empty when the request succeeded.
+    AzAPICall (Via 'Single'). Via is the route of the last attempt. Error is empty when the last answer was a success
+    (2xx); with listenOn StatusCode, a non-2xx status gives Outcome 'Success' with Error filled. Pages counts the
+    pages in Result.
     #>
     [CmdletBinding()]
     param (
@@ -1016,6 +1021,8 @@ function AzAPICallBatch {
             if ($fieldName -notin $knownFields) { throw "Error - AzAPICallBatch: $requestLabel has an unknown field '$fieldName' (known: $($knownFields -join ', '))" }
         }
         if ([string]::IsNullOrWhiteSpace([string]$fields['id'])) { throw "Error - AzAPICallBatch: $requestLabel has no id" }
+        #the result is indexed by id: an [int] index on an ordered dictionary selects by position, not by key
+        if ($fields['id'] -isnot [string]) { throw "Error - AzAPICallBatch: $requestLabel has an id of type [$($fields['id'].GetType().Name)]; ids must be strings (the result is indexed by id)" }
         $id = [string]$fields['id']
         if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$id'" }
         if ([string]$fields['uri'] -notlike 'https://*') { throw "Error - AzAPICallBatch: request '$id' needs an absolute https uri (got: '$($fields['uri'])')" }
@@ -1026,15 +1033,15 @@ function AzAPICallBatch {
         if ($itemListenOn -notin $validListenOn) { throw "Error - AzAPICallBatch: request '$id' has an invalid listenOn '$itemListenOn' (valid: $($validListenOn -join ', '))" }
         $itemUnhandledErrorAction = if ($fields['unhandledErrorAction']) { [string]$fields['unhandledErrorAction'] } else { $unhandledErrorAction }
         if ($itemUnhandledErrorAction -notin @('Stop', 'Continue', 'ContinueQuiet')) { throw "Error - AzAPICallBatch: request '$id' has an invalid unhandledErrorAction '$itemUnhandledErrorAction'" }
-        if ($fields['body']) {
-            try { $null = [string]$fields['body'] | ConvertFrom-Json -ErrorAction Stop }
-            catch { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
-        }
-
         $itemMethod = if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' }
         $isResourceGraph = [bool]($armUrl -and [string]$fields['uri'] -like "$armUrl/providers/Microsoft.ResourceGraph/*")
         $isGraphReadOnlyPost = [bool]($graphUrl -and $itemMethod -eq 'POST' -and $fields['body'] -and [string]$fields['uri'] -match $graphReadOnlyActionPattern)
         $isArmReadOnlyPost = [bool]($armUrl -and $itemMethod -eq 'POST' -and [string]$fields['uri'] -match $armReadOnlyActionPattern)
+        if ($fields['body'] -and ($isResourceGraph -or $isGraphReadOnlyPost -or $isArmReadOnlyPost)) {
+            #a body that can travel in an envelope is embedded as is, so it must be JSON (other bodies go to AzAPICall unchanged)
+            try { $null = [string]$fields['body'] | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
+            catch { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
+        }
         if ($itemMethod -ne 'GET' -and -not $isResourceGraph -and -not $isGraphReadOnlyPost -and -not $isArmReadOnlyPost) {
             debugAzAPICallBatch -debugMessage "[$id] $itemMethod is sent once with AzAPICall (only GET, Azure Resource Graph queries and read-only actions travel in envelopes)"
         }
@@ -1202,7 +1209,9 @@ function AzAPICallBatch {
         param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][hashtable]$callInfo)
         $itemResult = $results[$workItem.Id]
         if ($null -ne $callInfo.StatusCode) { $itemResult.StatusCode = $callInfo.StatusCode }
-        if ($callInfo.ErrorBody -or $callInfo.Reason) {
+        #as in the envelope route: an error object whenever the last answer was not a success, or the request did not succeed
+        $lastAnswerFailed = $null -ne $callInfo.StatusCode -and $callInfo.StatusCode -notin 200..204
+        if ($callInfo.ErrorBody -or $callInfo.Reason -or $lastAnswerFailed -or $callInfo.Outcome -in @('Failed', 'Skipped', 'Returned')) {
             setItemError -workItem $workItem -statusCode $callInfo.StatusCode -errorBody $callInfo.ErrorBody -message $callInfo.Reason
         }
         else {
@@ -1216,7 +1225,7 @@ function AzAPICallBatch {
         #request's own result), and is passed on under Stop; returns $true when AzAPICall returned
         param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][hashtable]$singleCall, [Parameter(Mandatory)][hashtable]$callInfo, [Parameter(Mandatory)][ref]$output)
         try {
-            $output.Value = AzAPICall @singleCall -callInfo $callInfo
+            $output.Value = AzAPICall @singleCall -internalCallInfo $callInfo
             return $true
         }
         catch {
@@ -1261,6 +1270,7 @@ function AzAPICallBatch {
             return
         }
         debugAzAPICallBatch -debugMessage "[$($workItem.Id)] remaining pages via AzAPICall: $($workItem.Uri)"
+        $results[$workItem.Id].Via = 'Single'
         $singleCall = getSingleCallParameters -workItem $workItem
         $singleCall.listenOn = 'Raw'
         $singleCall.Remove('noPaging')
@@ -1366,6 +1376,7 @@ function AzAPICallBatch {
                     $workItem.DuplicateLinkRestarts++
                     debugAzAPICallBatch -debugMessage "[$($workItem.Id)] skip token equals the previous one - re-starting (#$($workItem.DuplicateLinkRestarts))"
                     $workItem.Collection = [System.Collections.ArrayList]@()
+                    $workItem.Pages = 0
                 }
                 $workItem.Body = $nextPage.body
                 $workItem.NextIsPage = $true
@@ -1380,6 +1391,7 @@ function AzAPICallBatch {
                     $workItem.DuplicateLinkRestarts++
                     Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $($workItem.CurrentTask) - next page link equals the request uri - re-starting (#$($workItem.DuplicateLinkRestarts)) in 10 seconds"
                     $workItem.Collection = [System.Collections.ArrayList]@()
+                    $workItem.Pages = 0
                     $workItem.Uri = $workItem.OriginalUri
                     $workItem.NotBeforeTicks = $nowTicks + 10 * [TimeSpan]::TicksPerSecond
                 }
@@ -1604,7 +1616,7 @@ function AzAPICallBatch {
             listenOn               = 'Content'
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
-            currentTask            = "$currentTask - Microsoft Graph $version `$batch ($($chunk.Count) requests, round $round)"
+            currentTask            = "AzAPICallBatch envelope: Microsoft Graph $version `$batch ($($chunk.Count) requests, round $round) [$currentTask]"
         }
         $envelope = $null
         $envelopeError = $null
@@ -1661,7 +1673,7 @@ function AzAPICallBatch {
             listenOn               = 'Raw'
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
-            currentTask            = "$currentTask - ARM /batch result (round $round)"
+            currentTask            = "AzAPICallBatch envelope: ARM /batch result (round $round) [$currentTask]"
         }
         while ($true) {
             $poll = getRawResponseParts -response (AzAPICall @pollCall -uri $location)
@@ -1710,7 +1722,7 @@ function AzAPICallBatch {
             listenOn               = 'Raw'
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
-            currentTask            = "$currentTask - ARM /batch ($($chunk.Count) requests, round $round)"
+            currentTask            = "AzAPICallBatch envelope: ARM /batch ($($chunk.Count) requests, round $round) [$currentTask]"
         }
         $envelopeStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         $failure = $null
@@ -1815,6 +1827,10 @@ function AzAPICallBatch {
             for ($offset = 0; $offset -lt $groupItems.Count; $offset += $chunkSize) {
                 $chunk = @($groupItems[$offset..([Math]::Min($offset + $chunkSize, $groupItems.Count) - 1)])
                 if ($routeGroup.Name -eq 'ARMBatch') {
+                    if ($batchState.ARMBatchDisabled) {
+                        #the circuit breaker tripped in this round: the remaining requests are routed again ('Single') in the next round
+                        break
+                    }
                     invokeARMEnvelope -chunk $chunk -fallbackToSingleCalls (-not $noFallback) -pollTimeoutSeconds $armBatchPollTimeoutSeconds
                 }
                 else {
