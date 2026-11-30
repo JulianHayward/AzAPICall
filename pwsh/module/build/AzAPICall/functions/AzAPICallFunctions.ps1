@@ -988,19 +988,10 @@ function AzAPICallBatch {
     #item records (created by initAzAPICall); envelopes are tracked by AzAPICall in arrayAPICallTracking
     $batchItemTracking = $AzAPICallConfiguration['arrayAPICallTrackingBatchItems']
     $batchableListenOn = @('Value', 'Content', 'ContentProperties', 'StatusCode')
-    #Microsoft Graph POST actions that only read (safe to resend): the only POSTs that travel in Graph $batch envelopes.
-    #Any other POST, and every PUT, PATCH and DELETE, is sent once with AzAPICall (route 'Single'), never in an envelope.
-    $graphReadOnlyActions = @('getByIds', 'getMemberGroups', 'getMemberObjects', 'checkMemberGroups', 'checkMemberObjects')
-    $graphReadOnlyActionPattern = "^$([regex]::Escape([string]$graphUrl))/(v1\.0|beta)/[^?#]*/(microsoft\.graph\.)?($($graphReadOnlyActions -join '|'))(\?.*)?$"
-    #Azure Resource Manager POST actions that only read (with or without a body): travel in ARM /batch envelopes with -enableARMBatch.
-    #Not listed on purpose: Cost Management query (strict quota of its own; envelopes would not save time).
-    $armReadOnlyActionPaths = @(
-        '(/[^?#]*)?/providers/Microsoft\.PolicyInsights/policyStates/latest/summarize'
-        '/providers/Microsoft\.Management/getEntities'
-        '/providers/Microsoft\.Management/serviceGroups/[^/?#]+/listAncestors'
-        '/providers/Microsoft\.Carbon/carbonEmissionReports'
-    )
-    $armReadOnlyActionPattern = "^$([regex]::Escape([string]$armUrl))($($armReadOnlyActionPaths -join '|'))(\?.*)?$"
+    #POSTs that only read (safe to resend) are listed in azAPICallGetReadOnlyPostKind: Microsoft Graph read-only actions
+    #travel in Graph $batch envelopes; Resource Graph queries and ARM read-only actions (with or without a body) in ARM
+    #/batch envelopes with -enableARMBatch. Any other POST, and every PUT, PATCH and DELETE, is sent once with AzAPICall
+    #(route 'Single'), never in an envelope.
 
     #region validate input (nothing is sent before every request is valid)
     $knownFields = @('id', 'uri', 'method', 'body', 'listenOn', 'consistencyLevel', 'noPaging', 'validateAccess', 'skipOnErrorCode', 'currentTask', 'unhandledErrorAction', 'caller', 'saResourceGroupName')
@@ -1034,9 +1025,10 @@ function AzAPICallBatch {
         $itemUnhandledErrorAction = if ($fields['unhandledErrorAction']) { [string]$fields['unhandledErrorAction'] } else { $unhandledErrorAction }
         if ($itemUnhandledErrorAction -notin @('Stop', 'Continue', 'ContinueQuiet')) { throw "Error - AzAPICallBatch: request '$id' has an invalid unhandledErrorAction '$itemUnhandledErrorAction'" }
         $itemMethod = if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' }
-        $isResourceGraph = [bool]($armUrl -and [string]$fields['uri'] -like "$armUrl/providers/Microsoft.ResourceGraph/*")
-        $isGraphReadOnlyPost = [bool]($graphUrl -and $itemMethod -eq 'POST' -and $fields['body'] -and [string]$fields['uri'] -match $graphReadOnlyActionPattern)
-        $isArmReadOnlyPost = [bool]($armUrl -and $itemMethod -eq 'POST' -and [string]$fields['uri'] -match $armReadOnlyActionPattern)
+        $readOnlyPostKind = azAPICallGetReadOnlyPostKind -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration
+        $isResourceGraph = $readOnlyPostKind -eq 'ResourceGraph'
+        $isGraphReadOnlyPost = [bool]($itemMethod -eq 'POST' -and $fields['body'] -and $readOnlyPostKind -eq 'GraphAction')
+        $isArmReadOnlyPost = [bool]($itemMethod -eq 'POST' -and $readOnlyPostKind -eq 'ARMAction')
         if ($fields['body'] -and ($isResourceGraph -or $isGraphReadOnlyPost -or $isArmReadOnlyPost)) {
             #a body that can travel in an envelope is embedded as is, so it must be JSON (other bodies go to AzAPICall unchanged)
             try { $null = [string]$fields['body'] | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
@@ -1939,6 +1931,50 @@ function azAPICallGetNextPage {
     return @{ kind = 'none'; uri = $null; isDuplicate = $false; debugMessage = 'NextLink/skipToken/NextMarker: none' }
 }
 
+function azAPICallGetReadOnlyPostKind {
+    #kind of a POST that only reads, so that sending it again is safe; $null for any other uri:
+    #  'ResourceGraph'  Azure Resource Graph query
+    #  'GraphAction'    Microsoft Graph read-only action (getByIds, getMemberGroups, ...)
+    #  'ARMAction'      Azure Resource Manager read-only action (policyStates/latest/summarize, getEntities, ...)
+    #  'MonitorMetrics' Azure Monitor metrics batch query (metrics:getBatch)
+    #Used by AzAPICallBatch (which POSTs travel in envelopes) and by the error handler (which POSTs are retried on a 503 or
+    #504 by status code). Any other POST, and every PUT, PATCH and DELETE, is treated as a write.
+    param (
+        [Parameter(Mandatory)]
+        [string]
+        $uri,
+
+        [Parameter(Mandatory)]
+        [object]
+        $AzAPICallConfiguration
+    )
+
+    $graphUrl = [string]$AzAPICallConfiguration['azAPIEndpointUrls'].MicrosoftGraph
+    $armUrl = [string]$AzAPICallConfiguration['azAPIEndpointUrls'].ARM
+    if ($armUrl -and $uri -like "$armUrl/providers/Microsoft.ResourceGraph/*") {
+        return 'ResourceGraph'
+    }
+    $graphReadOnlyActions = @('getByIds', 'getMemberGroups', 'getMemberObjects', 'checkMemberGroups', 'checkMemberObjects')
+    if ($graphUrl -and $uri -match "^$([regex]::Escape($graphUrl))/(v1\.0|beta)/[^?#]*/(microsoft\.graph\.)?($($graphReadOnlyActions -join '|'))(\?.*)?$") {
+        return 'GraphAction'
+    }
+    #not listed on purpose: Cost Management query (a read, but with a strict quota of its own; envelopes would not save time)
+    $armReadOnlyActionPaths = @(
+        '(/[^?#]*)?/providers/Microsoft\.PolicyInsights/policyStates/latest/summarize'
+        '/providers/Microsoft\.Management/getEntities'
+        '/providers/Microsoft\.Management/serviceGroups/[^/?#]+/listAncestors'
+        '/providers/Microsoft\.Carbon/carbonEmissionReports'
+    )
+    if ($armUrl -and $uri -match "^$([regex]::Escape($armUrl))($($armReadOnlyActionPaths -join '|'))(\?.*)?$") {
+        return 'ARMAction'
+    }
+    $metricsSuffix = [string]$AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics
+    if ($metricsSuffix -and $uri -match "^https://[^/?#]+$([regex]::Escape($metricsSuffix))/subscriptions/[^/?#]+/metrics:getBatch(\?.*)?$") {
+        return 'MonitorMetrics'
+    }
+    return $null
+}
+
 function azAPICallGetRetryAfterSeconds {
     #returns the wait the server asks for in whole seconds (at least 1), or $null when the response carries none
     #sources: Retry-After (seconds or HTTP-date), Cost Management '*-retry-after' headers (largest wins),
@@ -1983,7 +2019,7 @@ function azAPICallGetRetryAfterSeconds {
 }
 
 function azAPICallGetTargetEndpoint {
-    #target endpoint of a uri (Storage, MonitorIngest, Kusto, ARM or a regional ARM endpoint, MicrosoftGraph, ...);
+    #target endpoint of a uri (Storage, MonitorIngest, MonitorMetrics, Kusto, ARM or a regional ARM endpoint, MicrosoftGraph, ...);
     #throws for a host that is not a known endpoint. Used by AzAPICall per attempt and by AzAPICallBatch to validate requests.
     param (
         [Parameter(Mandatory)]
@@ -2001,6 +2037,10 @@ function azAPICallGetTargetEndpoint {
     }
     if ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest))") {
         return 'MonitorIngest'
+    }
+    #defined for some clouds only (setAzureEnvironment); without the key, the host is unknown
+    if ($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics -and $uriSplitted[2] -like "*$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics)") {
+        return 'MonitorMetrics'
     }
     if ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].Kusto))") {
         return 'Kusto'
@@ -2098,7 +2138,11 @@ function AzAPICallErrorHandler {
         { $_ -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].MicrosoftGraph)/*/roleManagement/directory/roleAssignmentScheduleInstances*" } { $getMicrosoftGraphRoleAssignmentScheduleInstances = $true }
     }
 
-    if ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499) {
+    if ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499 -or
+        #503/504 whose JSON error body has a code that no rule knows (answers without a body, or with a body that is not JSON,
+        #are retried by the rules at the end), for reads only: a write sent again could run twice (for example a Logs Ingestion POST)
+        (($actualStatusCode -eq 503 -or $actualStatusCode -eq 504) -and $catchResult -and $catchResult -isnot [string] -and
+        ($method -in @('GET', 'HEAD') -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))) {
         $maxTries = 15
         if ($tryCounter -gt $maxTries) {
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: exit (after $maxTries tries)"
@@ -2579,12 +2623,19 @@ function AzAPICallErrorHandler {
         $catchResult.error.code -eq 429 -or
         $catchResult.error.code -eq 'RateLimiting' -or
         $catchResult.code -eq 'TooManyRequests' -or
-        $actualStatusCode -eq 429
+        $actualStatusCode -eq 429 -or
+        #529: Azure Monitor metrics batch API (metrics:getBatch) is overloaded; Microsoft asks for an exponential backoff
+        $actualStatusCode -eq 529
     ) {
         $doRetry = $true
         #estimated wait (pre-2.0.0 formulas); used when the response carries no Retry-After or honourRetryAfter is off
         $sleepSeconds = 10
-        if ($actualStatusCode -eq 429 -and $catchResult.error.code -eq 'OperationNotAllowed') {
+        if ($actualStatusCode -eq 529) {
+            #exponential: 2, 4, 8, 16, 32, then 60 seconds
+            $sleepSeconds = [int][Math]::Min(60, [Math]::Pow(2, [Math]::Max(1, [int]$tryCounter)))
+            $throttleRuleId = '5b29e7a1'
+        }
+        elseif ($actualStatusCode -eq 429 -and $catchResult.error.code -eq 'OperationNotAllowed') {
             $sleepSeconds = ($sleepSeconds + $tryCounter)
             $throttleRuleId = '08c926e7'
         }
@@ -2946,8 +2997,8 @@ function createBearerToken {
     if ($targetEndPoint -eq 'Storage') {
         Logging -preventWriteOutput $true -logMessage " +Processing new bearer token request '$targetEndPoint' `"$($AzApiCallConfiguration['azAPIEndpointUrls'].$targetEndPoint)`" ($(($AzApiCallConfiguration['azAPIEndpointUrls']).StorageAuth))"
     }
-    elseif ($targetEndPoint -eq 'MonitorIngest') {
-        Logging -preventWriteOutput $true -logMessage " +Processing new bearer token request '$targetEndPoint' `"$($AzApiCallConfiguration['azAPIEndpointUrls'].$targetEndPoint)`" ($(($AzApiCallConfiguration['azAPIEndpointUrls']).MonitorIngestAuth))"
+    elseif ($targetEndPoint -in @('MonitorIngest', 'MonitorMetrics')) {
+        Logging -preventWriteOutput $true -logMessage " +Processing new bearer token request '$targetEndPoint' `"$($AzApiCallConfiguration['azAPIEndpointUrls'].$targetEndPoint)`" ($(($AzApiCallConfiguration['azAPIEndpointUrls']).("$($targetEndPoint)Auth")))"
     }
     elseif ($targetEndPoint -eq 'Kusto') {
         if (-not $TargetCluster) {
@@ -2995,8 +3046,8 @@ function createBearerToken {
             if ($targetEndPoint -eq 'Storage') {
                 Logging -preventWriteOutput $true -logMessage " +Bearer token '$targetEndPoint' ($(($AzApiCallConfiguration['azAPIEndpointUrls']).StorageAuth)): [tokenRequestProcessed: '$dateTimeTokenCreated']; [expiryDateTime: '$bearerAccessTokenExpiryDateTime']; [timeUntilExpiry: '$bearerAccessTokenTimeToExpiry']" -logMessageForegroundColor 'DarkGray'
             }
-            elseif ($targetEndPoint -eq 'MonitorIngest') {
-                Logging -preventWriteOutput $true -logMessage " +Bearer token '$targetEndPoint' ($(($AzApiCallConfiguration['azAPIEndpointUrls']).MonitorIngestAuth)): [tokenRequestProcessed: '$dateTimeTokenCreated']; [expiryDateTime: '$bearerAccessTokenExpiryDateTime']; [timeUntilExpiry: '$bearerAccessTokenTimeToExpiry']" -logMessageForegroundColor 'DarkGray'
+            elseif ($targetEndPoint -in @('MonitorIngest', 'MonitorMetrics')) {
+                Logging -preventWriteOutput $true -logMessage " +Bearer token '$targetEndPoint' ($(($AzApiCallConfiguration['azAPIEndpointUrls']).("$($targetEndPoint)Auth"))):[tokenRequestProcessed: '$dateTimeTokenCreated']; [expiryDateTime: '$bearerAccessTokenExpiryDateTime']; [timeUntilExpiry: '$bearerAccessTokenTimeToExpiry']" -logMessageForegroundColor 'DarkGray'
             }
             elseif ($targetEndPoint -eq 'Kusto') {
                 Logging -preventWriteOutput $true -logMessage " +Bearer token '$targetEndPoint' ($TargetCluster): [tokenRequestProcessed: '$dateTimeTokenCreated']; [expiryDateTime: '$bearerAccessTokenExpiryDateTime']; [timeUntilExpiry: '$bearerAccessTokenTimeToExpiry']" -logMessageForegroundColor 'DarkGray'
@@ -3013,8 +3064,9 @@ function createBearerToken {
                 $createdBearerToken = ([Microsoft.Azure.Commands.Common.Authentication.AzureSession]::Instance.AuthenticationFactory.Authenticate($azContext.Account, $azContext.Environment, $azContext.Tenant.id.ToString(), $null, [Microsoft.Azure.Commands.Common.Authentication.ShowDialog]::Never, $null, "$tokenRequestEndPoint")).AccessToken
                 setBearerAccessToken -createdBearerToken $createdBearerToken -targetEndPoint $targetEndPoint -AzAPICallConfiguration $AzAPICallConfiguration
             }
-            elseif ($targetEndPoint -eq 'MonitorIngest') {
-                $tokenRequestEndPoint = ($AzApiCallConfiguration['azAPIEndpointUrls']).MonitorIngestAuth
+            elseif ($targetEndPoint -in @('MonitorIngest', 'MonitorMetrics')) {
+                #the endpoint url is a host suffix; the token audience is the matching ...Auth url
+                $tokenRequestEndPoint = ($AzApiCallConfiguration['azAPIEndpointUrls']).("$($targetEndPoint)Auth")
                 $createdBearerToken = ([Microsoft.Azure.Commands.Common.Authentication.AzureSession]::Instance.AuthenticationFactory.Authenticate($azContext.Account, $azContext.Environment, $azContext.Tenant.id.ToString(), $null, [Microsoft.Azure.Commands.Common.Authentication.ShowDialog]::Never, $null, "$tokenRequestEndPoint")).AccessToken
                 setBearerAccessToken -createdBearerToken $createdBearerToken -targetEndPoint $targetEndPoint -AzAPICallConfiguration $AzAPICallConfiguration
             }
@@ -3263,6 +3315,7 @@ function getAzAPICallInternalFunctions {
         'azAPICallUnroll'
         'azAPICallAddResponseToCollection'
         'azAPICallGetNextPage'
+        'azAPICallGetReadOnlyPostKind'
         'azAPICallGetRetryAfterSeconds'
         'azAPICallGetTargetEndpoint'
         'azAPICallGetThrottleScope'
@@ -3721,6 +3774,21 @@ function setAzureEnvironment {
     Logging -preventWriteOutput $true -logMessage "  Set endpoint: 'MonitorIngest'; endpoint url: '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest)'"
     $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth = $ingestMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)
     Logging -preventWriteOutput $true -logMessage "  Auth endpoint for 'MonitorIngest': '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth)'"
+    #MonitorMetrics (Azure Monitor metrics batch API, metrics:getBatch) https://learn.microsoft.com/azure/azure-monitor/metrics/migrate-to-batch-api
+    #AzureCloud only: the hosts and token audiences of other clouds are not documented. Where it is not defined, the key
+    #azAPIEndpointUrls.MonitorMetrics is missing (callers can check it and fall back to the per-resource ARM metrics call)
+    $metricsMonitorAuthUrls = @{
+        AzureCloud = 'https://metrics.monitor.azure.com'
+    }
+    if ($metricsMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)) {
+        $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth = $metricsMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)
+        $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics = ".$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth -replace 'https://')"
+        Logging -preventWriteOutput $true -logMessage "  Set endpoint: 'MonitorMetrics'; endpoint url: '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics)'"
+        Logging -preventWriteOutput $true -logMessage "  Auth endpoint for 'MonitorMetrics': '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth)'"
+    }
+    else {
+        Logging -preventWriteOutput $true -logMessage "  Endpoint 'MonitorMetrics' (Azure Monitor metrics batch API) is not defined for environment '$($AzApiCallConfiguration['checkContext'].Environment.Name)'"
+    }
     #TokenExchangeAudience (workload identity federation) https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity#important-considerations-and-restrictions
     $tokenExchangeAudiences = @{
         AzureCloud        = 'api://AzureADTokenExchange'
@@ -3747,6 +3815,10 @@ function setAzureEnvironment {
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].StorageAuth)) = 'StorageAuth'
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngest)) = 'MonitorIngest'
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth)) = 'MonitorIngestAuth'
+    if ($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetrics) {
+        $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetrics)) = 'MonitorMetrics'
+        $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth)) = 'MonitorMetricsAuth'
+    }
 
     Logging -preventWriteOutput $true -logMessage '  Set environment endPoint url mapping succeeded' -logMessageForegroundColor 'Green'
     return $AzApiCallConfiguration
