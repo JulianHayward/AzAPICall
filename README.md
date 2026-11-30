@@ -140,6 +140,7 @@ $results['groupCount'].Result
 | Microsoft Graph read-only actions: `POST` with a body to `.../getByIds`, `.../getMemberGroups`, `.../getMemberObjects`, `.../checkMemberGroups` or `.../checkMemberObjects` (also with the `microsoft.graph.` prefix; `listenOn` as above) | `$batch` envelopes |
 | Azure Resource Manager `GET` on the global host (`listenOn` as above), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
 | Azure Resource Graph queries (`POST` with a body to `{ARM}/providers/Microsoft.ResourceGraph/resources`), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
+| ARM read-only actions on the global host, **only with `-enableARMBatch`**: `POST` to `.../providers/Microsoft.PolicyInsights/policyStates/latest/summarize` (any scope), `/providers/Microsoft.Management/getEntities`, `/providers/Microsoft.Management/serviceGroups/{id}/listAncestors`, `/providers/Microsoft.Carbon/carbonEmissionReports` | ARM `/batch` envelopes |
 | Everything else: other endpoints, `Headers`, `Raw`, and **every other `POST`, `PUT`, `PATCH` and `DELETE`** | `AzAPICall`, one request at a time |
 
 A request that is the only one left in a round is also sent with `AzAPICall`. This includes the last pages of a long list: when other lists have finished, its remaining pages are fetched by `AzAPICall`'s normal paging.
@@ -159,7 +160,7 @@ A request that is the only one left in a round is also sent with `AzAPICall`. Th
 
 **ARM batching (`-enableARMBatch`, opt-in):** Azure Resource Manager has a `/batch` endpoint that the Azure portal uses but that is **not a documented API**, so it is off by default:
 
-- Only `GET` requests and Azure Resource Graph queries to the global ARM host (for example `https://management.azure.com`) are batched. Regional hosts are sent with `AzAPICall`, because one such URL makes ARM reject the whole envelope.
+- Only `GET` requests, Azure Resource Graph queries and the read-only actions listed above, to the global ARM host (for example `https://management.azure.com`), are batched. Regional hosts are sent with `AzAPICall`, because one such URL makes ARM reject the whole envelope. Cost Management `query` is a read too, but is not batched: its strict quota sets the pace, so envelopes would not save time.
 - `-maxBatchSize` (default 20) can be raised up to 500 for ARM. Above 20, ARM answers asynchronously; AzAPICallBatch polls the result, but this is usually slower than several envelopes of 20.
 - If ARM envelopes fail twice in a row, ARM batching is switched off for the session (`$azAPICallConf['batchState']`, shared by all runspaces using the configuration) and ARM requests are sent with `AzAPICall`.
 - Each request still counts against the ARM limits of its subscription; a throttled subscription only delays its own requests.

@@ -25,7 +25,9 @@ function AzAPICallBatch {
     ARM answer asynchronously (polled; slower in practice), so 20 is the default.
 
     .PARAMETER enableARMBatch
-    Also send Azure Resource Manager GET requests and Azure Resource Graph queries (global host only) in ARM /batch envelopes.
+    Also send Azure Resource Manager GET requests, Azure Resource Graph queries and read-only ARM actions (POST to
+    policyStates/latest/summarize, Microsoft.Management/getEntities, serviceGroups/{id}/listAncestors and
+    Microsoft.Carbon/carbonEmissionReports) to the global host in ARM /batch envelopes.
     ARM /batch is not a documented API: if envelopes fail twice in a row, ARM batching is switched off for the
     session ($AzAPICallConfiguration['batchState']) and ARM requests are sent with AzAPICall one by one.
 
@@ -127,6 +129,15 @@ function AzAPICallBatch {
     #Any other POST, and every PUT, PATCH and DELETE, is sent once with AzAPICall (route 'Single'), never in an envelope.
     $graphReadOnlyActions = @('getByIds', 'getMemberGroups', 'getMemberObjects', 'checkMemberGroups', 'checkMemberObjects')
     $graphReadOnlyActionPattern = "^$([regex]::Escape([string]$graphUrl))/(v1\.0|beta)/[^?#]*/(microsoft\.graph\.)?($($graphReadOnlyActions -join '|'))(\?.*)?$"
+    #Azure Resource Manager POST actions that only read (with or without a body): travel in ARM /batch envelopes with -enableARMBatch.
+    #Not listed on purpose: Cost Management query (strict quota of its own; envelopes would not save time).
+    $armReadOnlyActionPaths = @(
+        '(/[^?#]*)?/providers/Microsoft\.PolicyInsights/policyStates/latest/summarize'
+        '/providers/Microsoft\.Management/getEntities'
+        '/providers/Microsoft\.Management/serviceGroups/[^/?#]+/listAncestors'
+        '/providers/Microsoft\.Carbon/carbonEmissionReports'
+    )
+    $armReadOnlyActionPattern = "^$([regex]::Escape([string]$armUrl))($($armReadOnlyActionPaths -join '|'))(\?.*)?$"
 
     #region validate input (nothing is sent before every request is valid)
     $knownFields = @('id', 'uri', 'method', 'body', 'listenOn', 'consistencyLevel', 'noPaging', 'validateAccess', 'skipOnErrorCode', 'currentTask', 'unhandledErrorAction', 'caller', 'saResourceGroupName')
@@ -162,8 +173,9 @@ function AzAPICallBatch {
         $itemMethod = if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' }
         $isResourceGraph = [bool]($armUrl -and [string]$fields['uri'] -like "$armUrl/providers/Microsoft.ResourceGraph/*")
         $isGraphReadOnlyPost = [bool]($graphUrl -and $itemMethod -eq 'POST' -and $fields['body'] -and [string]$fields['uri'] -match $graphReadOnlyActionPattern)
-        if ($itemMethod -ne 'GET' -and -not $isResourceGraph -and -not $isGraphReadOnlyPost) {
-            debugAzAPICallBatch -debugMessage "[$id] $itemMethod is sent once with AzAPICall (only GET, Azure Resource Graph queries and read-only Microsoft Graph actions travel in envelopes)"
+        $isArmReadOnlyPost = [bool]($armUrl -and $itemMethod -eq 'POST' -and [string]$fields['uri'] -match $armReadOnlyActionPattern)
+        if ($itemMethod -ne 'GET' -and -not $isResourceGraph -and -not $isGraphReadOnlyPost -and -not $isArmReadOnlyPost) {
+            debugAzAPICallBatch -debugMessage "[$id] $itemMethod is sent once with AzAPICall (only GET, Azure Resource Graph queries and read-only actions travel in envelopes)"
         }
 
         $workItem = @{
@@ -172,6 +184,7 @@ function AzAPICallBatch {
             Uri                   = [string]$fields['uri']
             IsResourceGraph       = $isResourceGraph
             IsGraphReadOnlyPost   = $isGraphReadOnlyPost
+            IsArmReadOnlyPost     = $isArmReadOnlyPost
             Method                = $itemMethod
             Body                  = $fields['body']
             ListenOn              = $itemListenOn
@@ -224,6 +237,11 @@ function AzAPICallBatch {
         if ($workItem.IsResourceGraph) {
             #Azure Resource Graph queries (POST with a body) travel in ARM /batch envelopes
             if ($armBatchAvailable -and $workItem.Method -eq 'POST' -and $workItem.Body) { return 'ARMBatch' }
+            return 'Single'
+        }
+        if ($workItem.IsArmReadOnlyPost) {
+            #read-only ARM action (POST, with or without a body)
+            if ($armBatchAvailable) { return 'ARMBatch' }
             return 'Single'
         }
         if ($workItem.IsGraphReadOnlyPost) {

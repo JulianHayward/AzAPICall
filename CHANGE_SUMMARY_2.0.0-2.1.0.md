@@ -7,8 +7,8 @@
 `AzAPICallBatch` runs many requests in one call and returns, for every request, what `AzAPICall` would return for it. See README, "AzAPICallBatch".
 
 - **Microsoft Graph:** `GET` requests to `v1.0` and `beta` travel in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20 requests, one API version per envelope. So do the read-only actions `getByIds`, `getMemberGroups`, `getMemberObjects`, `checkMemberGroups` and `checkMemberObjects` (`POST` with a body, embedded in the envelope as is).
-- **Writes are never batched:** every other `POST`, and every `PUT`, `PATCH` and `DELETE`, is sent exactly once with `AzAPICall`, never in an envelope. This way, falling back to single calls after a failed envelope cannot run a write twice.
-- **Azure Resource Manager (opt-in, `-enableARMBatch`):** `GET` requests and Azure Resource Graph queries to the global ARM host travel in ARM `/batch` envelopes. ARM `/batch` is used by the Azure portal but is **not a documented API**:
+- **Writes are never batched:** every `POST` not listed here, and every `PUT`, `PATCH` and `DELETE`, is sent exactly once with `AzAPICall`, never in an envelope. This way, falling back to single calls after a failed envelope cannot run a write twice.
+- **Azure Resource Manager (opt-in, `-enableARMBatch`):** `GET` requests, Azure Resource Graph queries and the read-only actions `policyStates/latest/summarize` (any scope), `Microsoft.Management/getEntities`, `serviceGroups/{id}/listAncestors` and `Microsoft.Carbon/carbonEmissionReports` (`POST`) to the global ARM host travel in ARM `/batch` envelopes. ARM `/batch` is used by the Azure portal but is **not a documented API**:
   - Only the configured global host is used; regional hosts would make ARM reject the whole envelope.
   - Asynchronous results (`202`, more than 20 requests per envelope) are polled.
   - Two failed envelopes in a row switch ARM batching off for the session (`$azAPICallConf['batchState']`).
@@ -27,6 +27,7 @@ Measured live (read-only requests, results identical to one `AzAPICall` per requ
 | 48 Microsoft Graph requests (lists, counts, single objects, errors) | 9.3 s, 66 HTTP calls | 3.6 s, 18 HTTP calls |
 | 50 Microsoft Graph read-only actions (`getMemberGroups`, `checkMemberGroups`, `getMemberObjects`, `getByIds`, errors) | 7.8 s, 50 HTTP calls | 1.4 s, 4 HTTP calls |
 | 55 ARM requests over 17 subscriptions (`-enableARMBatch`) | 21.1 s, 55 HTTP calls | 3.5 s, 4 HTTP calls |
+| 77 ARM read-only actions (`summarize` for 17 subscriptions and 55 management groups, `getEntities`, `listAncestors`, Carbon; `-enableARMBatch`) | 110.9 s, 77 HTTP calls | 24.9 s, 4 HTTP calls |
 | 42 Azure Resource Graph queries (`-enableARMBatch`) | 25.5 s, 58 HTTP calls | 25.3 s, 16 HTTP calls (the Resource Graph quota sets the pace) |
 
 Batching saves HTTP round trips, not quota: every request inside an envelope counts against the service's limits. When running `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly.
