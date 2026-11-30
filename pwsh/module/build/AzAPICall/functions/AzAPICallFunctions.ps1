@@ -419,6 +419,11 @@ function AzAPICall {
                             return 'ResourceUnavailable'
                         }
                     }
+                    elseif ($actualStatusCode -eq 429 -or $actualStatusCode -eq 529) {
+                        #throttling whose body is not JSON (for example a gateway's text or HTML page): the error handler's
+                        #throttle rule matches on the status alone, so it waits (Retry-After, shared cool-down) as for a JSON body
+                        $tryCounterUnexpectedError--
+                    }
                     else {
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) $($rawException)"
                         $unexpectedError = $true
@@ -900,8 +905,8 @@ function AzAPICallBatch {
     Ordered dictionary in input order: id -> [PSCustomObject]@{ Id; Uri; Result; Outcome; StatusCode; Error; Pages; Tries; Via }
     Result is what AzAPICall returns. Outcome: Success, Returned (error handler returned a value), Skipped (skipOnErrorCode),
     Failed (unhandled error under Continue/ContinueQuiet, or a retry budget ran out); also for requests sent with
-    AzAPICall (Via 'Single'). Via is the route of the last attempt. Error is empty when the last answer was a success
-    (2xx); with listenOn StatusCode, a non-2xx status gives Outcome 'Success' with Error filled. Pages counts the
+    AzAPICall (Via 'Single'). Via is the route of the last attempt. Error is empty when the request succeeded with a 2xx
+    answer, and filled when it ended Returned, Skipped or Failed (also after a 2xx answer); with listenOn StatusCode, a non-2xx status gives Outcome 'Success' with Error filled. Pages counts the
     pages in Result.
     #>
     [CmdletBinding()]
@@ -1426,7 +1431,8 @@ function AzAPICallBatch {
         }
         setItemError -workItem $workItem -statusCode $status -errorBody $catchResult
 
-        if ($nonJsonError) {
+        #throttling (429, 529) with a body that is not JSON goes to the error handler, as in AzAPICall
+        if ($nonJsonError -and $status -ne 429 -and $status -ne 529) {
             #as AzAPICall's unexpected-error path: up to 6 retries after 1, 1, 2, 4, 8, 16 seconds
             $workItem.UnexpectedErrorCount++
             if ($workItem.UnexpectedErrorCount -lt 7) {
@@ -1617,6 +1623,8 @@ function AzAPICallBatch {
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
             currentTask            = "AzAPICallBatch envelope: Microsoft Graph $version `$batch ($($chunk.Count) requests, round $round) [$currentTask]"
+            #the envelope carries reads only: the error handler may retry it on a 503/504 like a GET
+            internalCallInfo       = @{ ReadOnlyEnvelope = $true }
         }
         $envelope = $null
         $envelopeError = $null
@@ -1723,6 +1731,8 @@ function AzAPICallBatch {
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
             currentTask            = "AzAPICallBatch envelope: ARM /batch ($($chunk.Count) requests, round $round) [$currentTask]"
+            #the envelope carries reads only: the error handler may retry it on a 503/504 like a GET
+            internalCallInfo       = @{ ReadOnlyEnvelope = $true }
         }
         $envelopeStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         $failure = $null
@@ -2035,6 +2045,9 @@ function azAPICallGetTargetEndpoint {
     )
 
     $uriSplitted = $uri.split('/')
+    #host and port only: without a path, the text up to the third slash also holds the query or fragment, which must not
+    #decide the endpoint (and so which token is sent), for example 'https://example.org?x=.metrics.monitor.azure.com'
+    $uriSplitted[2] = ($uriSplitted[2] -split '[?#]', 2)[0]
     if ($AzAPICallConfiguration['azAPIEndpointUrls'].Storage.where({ [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($_))" })) {
         return 'Storage'
     }
@@ -2141,11 +2154,7 @@ function AzAPICallErrorHandler {
         { $_ -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].MicrosoftGraph)/*/roleManagement/directory/roleAssignmentScheduleInstances*" } { $getMicrosoftGraphRoleAssignmentScheduleInstances = $true }
     }
 
-    if ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499 -or
-        #503/504 whose JSON error body has a code that no rule knows (answers without a body, or with a body that is not JSON,
-        #are retried by the rules at the end), for reads only: a write sent again could run twice (for example a Logs Ingestion POST)
-        (($actualStatusCode -eq 503 -or $actualStatusCode -eq 504) -and $catchResult -and $catchResult -isnot [string] -and
-        ($method -in @('GET', 'HEAD') -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))) {
+    if ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499) {
         $maxTries = 15
         if ($tryCounter -gt $maxTries) {
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: exit (after $maxTries tries)"
@@ -2634,8 +2643,8 @@ function AzAPICallErrorHandler {
         #estimated wait (pre-2.0.0 formulas); used when the response carries no Retry-After or honourRetryAfter is off
         $sleepSeconds = 10
         if ($actualStatusCode -eq 529) {
-            #exponential: 2, 4, 8, 16, 32, then 60 seconds
-            $sleepSeconds = [int][Math]::Min(60, [Math]::Pow(2, [Math]::Max(1, [int]$tryCounter)))
+            #exponential: 2, 4, 8, 16, 32, then 60 seconds (the exponent is capped: 2^31 would overflow [int])
+            $sleepSeconds = [int][Math]::Min(60.0, [Math]::Pow(2.0, [double][Math]::Min(6, [Math]::Max(1, [int]$tryCounter))))
             $throttleRuleId = '5b29e7a1'
         }
         elseif ($actualStatusCode -eq 429 -and $catchResult.error.code -eq 'OperationNotAllowed') {
@@ -2861,6 +2870,31 @@ function AzAPICallErrorHandler {
         }
     }
 
+    #503/504 with a JSON error body that no rule above took (answers without a body, or with a body that is not JSON, are
+    #retried below for any method), for reads only: a write sent again could run twice (for example a Logs Ingestion POST).
+    #Reads: GET, HEAD, the POSTs listed in azAPICallGetReadOnlyPostKind, and the envelopes of AzAPICallBatch (they carry reads only)
+    elseif (($actualStatusCode -eq 503 -or $actualStatusCode -eq 504) -and $catchResult -and $catchResult -isnot [string] -and
+        ($method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration))))) {
+        $maxTries = 15
+        if ($tryCounter -gt $maxTries) {
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: exit (after $maxTries tries)"
+            $exitMsg = "AzAPICall: exit (after $maxTries tries)"
+        }
+        else {
+            $sleepSeconds = $tryCounter
+            if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSeconds) {
+                $sleepSeconds = $retryAfterSeconds
+            }
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: try again in $sleepSeconds second(s)"
+            $doRetry = $true
+            $response = @{
+                action            = 'retry' #break or return or returnCollection or retry
+                retryAfterSeconds = $sleepSeconds
+            }
+            return $response
+        }
+    }
+
     else {
         if (-not $catchResult.code -and -not $catchResult.error.code -and -not $catchResult.message -and -not $catchResult.error.message -and -not $catchResult -and $tryCounter -lt 6) {
             if ($actualStatusCode -eq 204 -and $getARMCostManagement) {
@@ -3050,7 +3084,7 @@ function createBearerToken {
                 Logging -preventWriteOutput $true -logMessage " +Bearer token '$targetEndPoint' ($(($AzApiCallConfiguration['azAPIEndpointUrls']).StorageAuth)): [tokenRequestProcessed: '$dateTimeTokenCreated']; [expiryDateTime: '$bearerAccessTokenExpiryDateTime']; [timeUntilExpiry: '$bearerAccessTokenTimeToExpiry']" -logMessageForegroundColor 'DarkGray'
             }
             elseif ($targetEndPoint -in @('MonitorIngest', 'MonitorMetrics')) {
-                Logging -preventWriteOutput $true -logMessage " +Bearer token '$targetEndPoint' ($(($AzApiCallConfiguration['azAPIEndpointUrls']).("$($targetEndPoint)Auth"))):[tokenRequestProcessed: '$dateTimeTokenCreated']; [expiryDateTime: '$bearerAccessTokenExpiryDateTime']; [timeUntilExpiry: '$bearerAccessTokenTimeToExpiry']" -logMessageForegroundColor 'DarkGray'
+                Logging -preventWriteOutput $true -logMessage " +Bearer token '$targetEndPoint' ($(($AzApiCallConfiguration['azAPIEndpointUrls']).("$($targetEndPoint)Auth"))): [tokenRequestProcessed: '$dateTimeTokenCreated']; [expiryDateTime: '$bearerAccessTokenExpiryDateTime']; [timeUntilExpiry: '$bearerAccessTokenTimeToExpiry']" -logMessageForegroundColor 'DarkGray'
             }
             elseif ($targetEndPoint -eq 'Kusto') {
                 Logging -preventWriteOutput $true -logMessage " +Bearer token '$targetEndPoint' ($TargetCluster): [tokenRequestProcessed: '$dateTimeTokenCreated']; [expiryDateTime: '$bearerAccessTokenExpiryDateTime']; [timeUntilExpiry: '$bearerAccessTokenTimeToExpiry']" -logMessageForegroundColor 'DarkGray'
