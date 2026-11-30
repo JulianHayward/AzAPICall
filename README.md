@@ -4,6 +4,8 @@
 
 AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer tokens, handling common API errors, and following supported pagination formats.
 
+What changed: [2.0.0 → 2.1.0](CHANGE_SUMMARY_2.0.0-2.1.0.md) (`AzAPICallBatch`, Azure Monitor metrics batch API, fixes) and [1.4.2 → 2.0.0](CHANGE_SUMMARY_1.4.2-2.0.0.md) (throttling: `Retry-After`, shared waits, retry budgets; breaking only for custom RuleSets).
+
 ## Table of contents
 
 - [AzAPICall](#azapicall)
@@ -174,6 +176,8 @@ A request that is the only one of its envelope type in a round (Microsoft Graph 
 
 **Limits:** batching saves HTTP round trips, not quota: Microsoft Graph and ARM count every request inside an envelope. When you run `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly: each runspace sends up to 20 requests per envelope.
 
+**When batching pays off:** with many small reads, for example per-object Microsoft Graph requests. Measured: 6,150 per-object Graph requests (owners, app role assignments, `getMemberGroups` and others for 1,230 service principals) took 77 to 127 seconds as one `AzAPICall` each in 25 to 100 runspaces, and 13 to 15 seconds with `AzAPICallBatch` in 10 runspaces of 300 requests each (308 HTTP calls). With few requests, or with long paged lists, single calls in parallel runspaces can be faster: the envelopes of a round are sent one after another, and each waits for its slowest request. Split large inputs over a few runspaces, one `AzAPICallBatch` call each.
+
 **Tracking:** each envelope is one record in `$azAPICallConf['arrayAPICallTracking']`, with a `CurrentTask` that starts with `AzAPICallBatch envelope:` (the envelope request has its own task name, so error rules that match a caller's task name apply to the caller's requests, not to the envelope). Each request inside an envelope adds a record to `$azAPICallConf['arrayAPICallTrackingBatchItems']`, with the same properties plus `BatchItemId`, `BatchRound`, `BatchUri` and `Via`.
 
 ## Supported endpoints
@@ -333,6 +337,8 @@ Example of a successful first request (the first attempt is tracked as `TryCount
 }
 ```
 
+`AzAPICallBatch` adds one record per envelope (its `CurrentTask` starts with `AzAPICallBatch envelope:`) and one record per request inside an envelope to `$azAPICallConf['arrayAPICallTrackingBatchItems']`. To count requests, add both lists; see [AzAPICallBatch](#azapicallbatch), "Tracking".
+
 On failure, `RawException` contains the PowerShell error record, not a pre-serialized JSON string. Its JSON representation depends on the error and serialization depth.
 
 You can also inspect request durations:
@@ -370,7 +376,7 @@ If you are using a PowerShell script within a pipeline and an `OIDC` service con
       ScriptType: 'InlineScript'
       Inline: |
         try {
-            Install-Module -Name 'AzAPICall' -RequiredVersion '1.4.2' -ErrorAction Stop
+            Install-Module -Name 'AzAPICall' -RequiredVersion '2.1.0' -ErrorAction Stop
         }
         catch {
             Write-Warning '33596ac3-5aab-4704-aef2-e1de6ac71f05'
@@ -398,7 +404,7 @@ Line |
 
 ### PowerShell runtime
 
-Use a currently supported PowerShell 7 release. Selected offline regression checks for this review were run on PowerShell 7.6.5; this is not a full live-Azure compatibility certification.
+Use a currently supported PowerShell 7 release. The offline tests of 2.1.0 ran on PowerShell 7.6; this is not a full live-Azure compatibility certification. `AzAPICallBatch` was not tested on versions older than 7.4 (see the known limitations in [CHANGE_SUMMARY_2.0.0-2.1.0.md](CHANGE_SUMMARY_2.0.0-2.1.0.md)).
 
 The module manifest does not declare a minimum PowerShell version. Some code paths use PowerShell 7 features such as `ConvertFrom-Json -AsHashtable`, so Windows PowerShell 5.1 compatibility should not be assumed. The separate [parallel example](pwsh/AzAPICallExample.ps1) checks for PowerShell Core 7 with a minimum version of 7.0.3; that historical minimum is not a recommendation to use an unsupported release.
 
