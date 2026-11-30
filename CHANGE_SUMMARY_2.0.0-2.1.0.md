@@ -38,6 +38,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - `AzAPICall` now sets the `marker` query parameter (URL-encoded once, replacing an existing one, other parameters kept).
   - It continues until `NextMarker` is empty, also across pages without entries.
   - A marker that repeats the current one ends the call per `unhandledErrorAction` instead of looping.
+- **Throttle scope of Policy compliance summaries:** `POST .../policyStates/latest/summarize` is counted by ARM against the subscription's reads (measured live), not its writes. A throttled summary now makes the subscription's reads wait (`ARM:<subscription>:R`, or `ARM:tenant:R` at Management Group scope), as ARM does; before, it made the writes wait.
 
 ## Internal changes
 
@@ -52,7 +53,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 
 - **`getAzAPICallFunctions`** returns a fifth key, `funcAzAPICallBatch`.
 - **Use a configuration created by `initAzAPICall` 2.1.0.** Inside the imported module, a configuration created by 2.0.0 still works. In a runspace that only has the function texts, `AzAPICall` 2.1.0 needs a 2.1.0 configuration; it stops with "AzAPICall internal functions are missing" otherwise.
-- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the Storage `NextMarker` fix (verified against recorded 2.0.0 results).
+- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the two fixes above: Storage `NextMarker` paging and the throttle scope of `summarize` (verified against recorded 2.0.0 results).
 
 ## Backlog
 

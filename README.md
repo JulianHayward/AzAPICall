@@ -268,7 +268,7 @@ The wait is shared with other requests on the same quota, including requests fro
 
 | Requests | Shared wait scope |
 | --- | --- |
-| Azure Resource Manager | per subscription (or tenant-level) and per read, write or delete |
+| Azure Resource Manager | per subscription (or tenant-level) and per read, write or delete (`POST` counts as a write, except `policyStates/latest/summarize`, which ARM counts as a read) |
 | Azure Resource Graph | one scope |
 | Cost Management query | one scope |
 | Microsoft Graph | per first path segment, for example `users` or `groups` |
