@@ -12,7 +12,7 @@
   - Only the configured global host is used; regional hosts would make ARM reject the whole envelope.
   - Asynchronous results (`202`, more than 20 requests per envelope) are polled.
   - Two failed envelopes in a row switch ARM batching off for the session (`$azAPICallConf['batchState']`), also for the ARM requests of the running call that were not sent yet.
-- **Everything else** (other endpoints, `listenOn Headers` and `Raw`), and a request that is the only one of its envelope type in a round, is sent with `AzAPICall`. Exception: the next page of an Azure Resource Graph query stays in an envelope.
+- **Everything else** (other endpoints, `listenOn Headers` and `Raw`, Microsoft Graph raw content such as `.../photo/$value`, which `$batch` would return base64-encoded), and a request that is the only one of its envelope type in a round, is sent with `AzAPICall`. Exception: the next page of an Azure Resource Graph query stays in an envelope.
 - **Requests:** `id` must be a unique string (the result is indexed by it). A body must be JSON only when the request can travel in an envelope.
 - **Envelope requests have their own task name** (`AzAPICallBatch envelope: ...`), so error rules keyed on the caller's `-currentTask` (for example `Getting Resource Properties*`) do not apply to the envelope itself.
 - **Per request, the same behaviour as `AzAPICall`:** output shape, paging (next pages of several lists travel together), error rules, `Retry-After`, shared waits per quota, retry budgets, token refresh, `skipOnErrorCode`, `listenOn StatusCode`, and `unhandledErrorAction`.
@@ -44,6 +44,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - **Changed return shape:** for a listing with more than one page, `-listenOn Content` (and `Raw`) now returns one element per page, an array, where 2.0.0 returned the first page only. Code that follows `NextMarker` itself should remove that loop, or pass `-noPaging`.
 - **Throttle scope of Policy compliance summaries:** `POST .../policyStates/latest/summarize` is counted by ARM against the subscription's reads (measured live), not its writes. A throttled summary now makes the subscription's reads wait (`ARM:<subscription>:R`, or `ARM:tenant:R` at Management Group scope), as ARM does; before, it made the writes wait.
 - **Token log lines no longer end up in results:** with `initAzAPICall -WriteMethod Output`, the log lines of `createBearerToken` ("+Processing new bearer token request ...") were written to the output stream and became part of the value `AzAPICall` returned when a token was requested during the call. They are now written as warnings, like `AzAPICall`'s other log lines.
+- **Errors of `Getting Resource Properties*` tasks get the normal handling:** a rule for this task name (used by AzGovViz) returned `ResourceOrResourcegroupNotFound` for `ResourceGroupNotFound` and `ResourceNotFound`, but also kept every other error away from the rules after it. A 429 was not waited for, `AuthorizationFailed` and `InsufficientPermissions` were not retried, and an error without a body was not retried: the request ended as an unhandled error (with `Stop`, it threw). These errors are now handled as for any other task. 5xx errors and expired tokens were not affected (their rules come first).
 
 ## Internal changes
 
@@ -58,7 +59,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 
 - **`getAzAPICallFunctions`** returns a fifth key, `funcAzAPICallBatch`.
 - **Use a configuration created by `initAzAPICall` 2.1.0.** Inside the imported module, a configuration created by 2.0.0 still works. In a runspace that only has the function texts, `AzAPICall` 2.1.0 needs a 2.1.0 configuration; it stops with "AzAPICall internal functions are missing" otherwise.
-- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the fixes above: Storage `NextMarker` paging (including its return shape), the throttle scope of `summarize`, and token log lines with `-WriteMethod Output` (verified against recorded 2.0.0 results and 62 further scenarios).
+- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the fixes above: Storage `NextMarker` paging (including its return shape), the throttle scope of `summarize`, token log lines with `-WriteMethod Output`, and the error handling of `Getting Resource Properties*` tasks (verified against recorded 2.0.0 results and 62 further scenarios).
 
 ## Backlog
 

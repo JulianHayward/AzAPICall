@@ -218,15 +218,14 @@ function AzAPICallErrorHandler {
         return $response
     }
 
-    elseif ($currentTask -like 'Getting Resource Properties*') {
-        if ($catchResult.error.code -eq 'ResourceGroupNotFound' -or $catchResult.error.code -eq 'ResourceNotFound') {
-            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - return 'ResourceOrResourcegroupNotFound'"
-            $response = @{
-                action    = 'return' #break or return
-                returnVar = 'ResourceOrResourcegroupNotFound'
-            }
-            return $response
+    #the error codes are part of the condition: any other error of this task (429, AuthorizationFailed, ...) goes to the rules below
+    elseif ($currentTask -like 'Getting Resource Properties*' -and ($catchResult.error.code -eq 'ResourceGroupNotFound' -or $catchResult.error.code -eq 'ResourceNotFound')) {
+        Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - return 'ResourceOrResourcegroupNotFound'"
+        $response = @{
+            action    = 'return' #break or return
+            returnVar = 'ResourceOrResourcegroupNotFound'
         }
+        return $response
     }
 
     elseif ($catchResult.error.code -like '*AuthorizationFailed*') {

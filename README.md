@@ -144,7 +144,7 @@ $results['groupCount'].Result
 | Azure Resource Manager `GET` on the global host (`listenOn` as above), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
 | Azure Resource Graph queries (`POST` with a body to `{ARM}/providers/Microsoft.ResourceGraph/...`, for example `/resources`), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
 | ARM read-only actions on the global host, **only with `-enableARMBatch`**: `POST` to `.../providers/Microsoft.PolicyInsights/policyStates/latest/summarize` (any scope), `/providers/Microsoft.Management/getEntities`, `/providers/Microsoft.Management/serviceGroups/{id}/listAncestors`, `/providers/Microsoft.Carbon/carbonEmissionReports` | ARM `/batch` envelopes |
-| Everything else: other endpoints, `Headers`, `Raw`, and **every other `POST`, `PUT`, `PATCH` and `DELETE`** | `AzAPICall`, one request at a time |
+| Everything else: other endpoints, `Headers`, `Raw`, Microsoft Graph raw content (a `$value` segment, for example `.../photo/$value`; `$batch` would return it base64-encoded), and **every other `POST`, `PUT`, `PATCH` and `DELETE`** | `AzAPICall`, one request at a time |
 
 A request that is the only one of its envelope type in a round (Microsoft Graph `v1.0`, Microsoft Graph `beta`, or ARM) is also sent with `AzAPICall`. This includes the last pages of a long list: when other lists have finished, its remaining pages are fetched by `AzAPICall`'s normal paging. Exception: the next page of an Azure Resource Graph query stays in an envelope, also when it is alone, because `AzAPICall` would restart a query whose skip token repeats from its first page.
 

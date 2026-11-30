@@ -4,7 +4,7 @@ function AzAPICallBatch {
     Runs many AzAPICall requests in one call; Microsoft Graph requests travel in $batch envelopes (up to 20 per envelope).
 
     .DESCRIPTION
-    Returns, per request, what AzAPICall would return for it. Microsoft Graph GET requests and read-only Graph actions
+    Returns, per request, what AzAPICall would return for it. Microsoft Graph GET requests (except raw content: a $value segment) and read-only Graph actions
     (POST with a body to getByIds, getMemberGroups, getMemberObjects, checkMemberGroups, checkMemberObjects; v1.0 and
     beta; listenOn Value, Content, ContentProperties or StatusCode) are sent in $batch envelopes; items are shaped,
     paged, retried and error-handled like AzAPICall does. All other requests, including every other POST, PUT, PATCH
@@ -262,6 +262,11 @@ function AzAPICallBatch {
         }
         if ($workItem.Method -ne 'GET' -or $workItem.Body) {
             #writes and other non-GET requests: sent once with AzAPICall, never in an envelope
+            return 'Single'
+        }
+        if ($graphUrl -and $workItem.Uri -match ('^' + [regex]::Escape($graphUrl) + '/[^?#]*/(\$|%24)value([/?#]|$)')) {
+            #raw content ($value: photos, MIME messages, file content) comes back base64-encoded inside $batch, where
+            #AzAPICall returns it as is: always sent with AzAPICall
             return 'Single'
         }
         if ($graphUrl -and $workItem.Uri -match "^$([regex]::Escape($graphUrl))/(v1\.0|beta)(/.*)$") {
