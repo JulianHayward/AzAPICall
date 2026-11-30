@@ -5,8 +5,8 @@ function getAzAPICallFunctions {
         funcGetJWTDetails     = $function:getJWTDetails.ToString()
         funcLogging           = $function:Logging.ToString()
     }
-    #AzAPICallBatch is only included where the module exports it (AzAPICallBeta)
-    if ($ExecutionContext.SessionState.Module.ExportedFunctions.ContainsKey('AzAPICallBatch')) {
+    #AzAPICallBatch (2.1.0 and later); Test-Path also works when the function files are dot-sourced instead of imported
+    if (Test-Path -LiteralPath 'function:AzAPICallBatch') {
         $functions.funcAzAPICallBatch = $function:AzAPICallBatch.ToString()
     }
     return $functions

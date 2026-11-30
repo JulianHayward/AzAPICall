@@ -4,6 +4,7 @@ function azAPICallUnroll {
     param (
         [Parameter(Mandatory)]
         [AllowEmptyCollection()]
+        [AllowNull()]
         [System.Collections.ArrayList]
         $collection
     )

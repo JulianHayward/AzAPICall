@@ -1,0 +1,42 @@
+function azAPICallGetTargetEndpoint {
+    #target endpoint of a uri (Storage, MonitorIngest, Kusto, ARM or a regional ARM endpoint, MicrosoftGraph, ...);
+    #throws for a host that is not a known endpoint. Used by AzAPICall per attempt and by AzAPICallBatch to validate requests.
+    param (
+        [Parameter(Mandatory)]
+        [string]
+        $uri,
+
+        [Parameter(Mandatory)]
+        [object]
+        $AzAPICallConfiguration
+    )
+
+    $uriSplitted = $uri.split('/')
+    if ($AzAPICallConfiguration['azAPIEndpointUrls'].Storage.where({ [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($_))" })) {
+        return 'Storage'
+    }
+    if ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest))") {
+        return 'MonitorIngest'
+    }
+    if ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].Kusto))") {
+        return 'Kusto'
+    }
+    if (($AzApiCallConfiguration['azAPIEndpoints']).($uriSplitted[2])) {
+        return ($AzApiCallConfiguration['azAPIEndpoints']).($uriSplitted[2])
+    }
+    if ($uriSplitted[2] -like "*.$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM.replace('https://',''))") {
+        $armUriSplitted = $uriSplitted[2].split('.')
+        if ($armUriSplitted[0] -in $AzApiCallConfiguration['htParameters'].ARMLocations) {
+            if (($AzApiCallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].ARM).replace('https://', '')))) {
+                return ($AzApiCallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].ARM).replace('https://', '')))
+            }
+            throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+        }
+        Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
+        Logging -preventWriteOutput $true -logMessage "!c712e5a2 Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
+        throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+    }
+    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
+    Logging -preventWriteOutput $true -logMessage "!ab981d8f Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
+    throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+}

@@ -15,8 +15,9 @@
 - **Everything else** (other endpoints, `listenOn Headers` and `Raw`), and a request left alone in a round, is sent with `AzAPICall`.
 - **Per request, the same behaviour as `AzAPICall`:** output shape, paging (next pages of several lists travel together), error rules, `Retry-After`, shared waits per quota, retry budgets, token refresh, `skipOnErrorCode`, `listenOn StatusCode`, and `unhandledErrorAction`.
   - With `Stop` (default), the first unhandled error throws.
-  - With `Continue` or `ContinueQuiet`, each result carries `Outcome` (`Success`, `Returned`, `Skipped`, `Failed`, `Single`) and `Error`.
-- **Resilience:** a failed envelope's requests are sent one by one (`-noFallback` marks them `Failed`). Requests missing from a response twice are sent one by one.
+  - With `Continue` or `ContinueQuiet`, each result carries `Outcome` (`Success`, `Returned`, `Skipped`, `Failed`; also for requests sent with `AzAPICall`) and `Error` (empty when the request succeeded). An exception inside `AzAPICall` ends only its own request.
+  - Requests to a host AzAPICall does not know are rejected during validation, before anything is sent.
+- **Resilience:** a failed envelope's requests are sent one by one (with `-noFallback` they end as unhandled errors instead). Requests missing from a response twice are sent one by one.
 - **Azure Resource Graph pacing:** at most 15 queries per round (`batchState.ARGQueriesPerRound`). When the per-user quota is used up, the next round waits for its reset.
 - **Tracking:** each envelope is one record in `arrayAPICallTracking`; each request inside an envelope adds a record to the new `arrayAPICallTrackingBatchItems`.
 
@@ -38,7 +39,9 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - `AzAPICall` now sets the `marker` query parameter (URL-encoded once, replacing an existing one, other parameters kept).
   - It continues until `NextMarker` is empty, also across pages without entries.
   - A marker that repeats the current one ends the call per `unhandledErrorAction` instead of looping.
+  - **Changed return shape:** for a listing with more than one page, `-listenOn Content` (and `Raw`) now returns one element per page, an array, where 2.0.0 returned the first page only. Code that follows `NextMarker` itself should remove that loop, or pass `-noPaging`.
 - **Throttle scope of Policy compliance summaries:** `POST .../policyStates/latest/summarize` is counted by ARM against the subscription's reads (measured live), not its writes. A throttled summary now makes the subscription's reads wait (`ARM:<subscription>:R`, or `ARM:tenant:R` at Management Group scope), as ARM does; before, it made the writes wait.
+- **Token log lines no longer end up in results:** with `initAzAPICall -WriteMethod Output`, the log lines of `createBearerToken` ("+Processing new bearer token request ...") were written to the output stream and became part of the value `AzAPICall` returned when a token was requested during the call. They are now written as warnings, like `AzAPICall`'s other log lines.
 
 ## Internal changes
 
@@ -53,7 +56,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 
 - **`getAzAPICallFunctions`** returns a fifth key, `funcAzAPICallBatch`.
 - **Use a configuration created by `initAzAPICall` 2.1.0.** Inside the imported module, a configuration created by 2.0.0 still works. In a runspace that only has the function texts, `AzAPICall` 2.1.0 needs a 2.1.0 configuration; it stops with "AzAPICall internal functions are missing" otherwise.
-- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the two fixes above: Storage `NextMarker` paging and the throttle scope of `summarize` (verified against recorded 2.0.0 results).
+- Behaviour of `AzAPICall` is unchanged from 2.0.0 except for the fixes above: Storage `NextMarker` paging (including its return shape), the throttle scope of `summarize`, and token log lines with `-WriteMethod Output` (verified against recorded 2.0.0 results and 62 further scenarios).
 
 ## Backlog
 
@@ -69,3 +72,7 @@ All items listed in `CHANGE_SUMMARY_1.4.1-1.4.2.md` are resolved:
 Known limitations:
 - ARM `/batch` is unverified in sovereign clouds (the circuit breaker falls back to single calls).
 - The shape of throttled Microsoft Graph batch items is taken from the documentation; it was not observed live.
+- A Microsoft Graph batch item answered with a redirect (3xx; documented for some file and report downloads) is treated as an error and retried; send such requests with `AzAPICall`.
+- Small differences from one `AzAPICall` per request: a batch item whose error body is not JSON is not retried as an unexpected error when it uses `listenOn StatusCode` or `skipOnErrorCode`; retry budgets start again when a request is finished by `AzAPICall` (it can be sent once more than the budget allows).
+- The ARM `/batch` failure counter in `batchState` is not updated atomically across runspaces; the circuit breaker may switch off one envelope later.
+- On PowerShell versions older than 7.4, characters outside ASCII in batched URLs (for example in a `$filter`) may be sent wrongly encoded; not tested.

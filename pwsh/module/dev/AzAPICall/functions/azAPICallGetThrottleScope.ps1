@@ -23,6 +23,8 @@ function azAPICallGetThrottleScope {
     $path = $uriObject.AbsolutePath
     if ($TargetEndpoint -like 'ARM*') {
         if ($path -like '*/providers/Microsoft.ResourceGraph/*') { return 'ARG' }
+        #ARM /batch envelopes and their results: a scope of their own (each item is metered by ARM per its own scope)
+        if ($path -eq '/batch' -or $path -like '/batch/*') { return 'ARMBatch' }
         if ($path -like '*/providers/Microsoft.CostManagement/query*') { return 'ARMCostManagementQuery' }
         $operation = 'W'
         if ($Method -in @('GET', 'HEAD')) { $operation = 'R' }

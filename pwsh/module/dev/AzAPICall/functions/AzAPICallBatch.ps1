@@ -32,12 +32,14 @@ function AzAPICallBatch {
     session ($AzAPICallConfiguration['batchState']) and ARM requests are sent with AzAPICall one by one.
 
     .PARAMETER noFallback
-    When a whole envelope fails, mark its requests 'Failed' instead of sending them with AzAPICall one by one.
+    When a whole envelope fails, do not send its requests with AzAPICall one by one: they end as unhandled errors
+    (Outcome 'Failed' under Continue/ContinueQuiet; with Stop, the first one throws).
 
     .OUTPUTS
     Ordered dictionary in input order: id -> [PSCustomObject]@{ Id; Uri; Result; Outcome; StatusCode; Error; Pages; Tries; Via }
     Result is what AzAPICall returns. Outcome: Success, Returned (error handler returned a value), Skipped (skipOnErrorCode),
-    Failed (unhandled error under Continue/ContinueQuiet, or a retry budget ran out), Single (sent with AzAPICall).
+    Failed (unhandled error under Continue/ContinueQuiet, or a retry budget ran out); also for requests sent with
+    AzAPICall (Via 'Single'). Error is empty when the request succeeded.
     #>
     [CmdletBinding()]
     param (
@@ -161,6 +163,9 @@ function AzAPICallBatch {
         $id = [string]$fields['id']
         if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$id'" }
         if ([string]$fields['uri'] -notlike 'https://*') { throw "Error - AzAPICallBatch: request '$id' needs an absolute https uri (got: '$($fields['uri'])')" }
+        #a host AzAPICall does not know would make AzAPICall throw later, after other requests (also writes) ran
+        try { $null = azAPICallGetTargetEndpoint -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration }
+        catch { throw "Error - AzAPICallBatch: request '$id' - $($_.Exception.Message)" }
         $itemListenOn = if ($fields['listenOn']) { [string]$fields['listenOn'] } else { 'Value' }
         if ($itemListenOn -notin $validListenOn) { throw "Error - AzAPICallBatch: request '$id' has an invalid listenOn '$itemListenOn' (valid: $($validListenOn -join ', '))" }
         $itemUnhandledErrorAction = if ($fields['unhandledErrorAction']) { [string]$fields['unhandledErrorAction'] } else { $unhandledErrorAction }
@@ -187,6 +192,7 @@ function AzAPICallBatch {
             IsArmReadOnlyPost     = $isArmReadOnlyPost
             Method                = $itemMethod
             Body                  = $fields['body']
+            OriginalBody          = $fields['body']
             ListenOn              = $itemListenOn
             ConsistencyLevel      = $fields['consistencyLevel']
             NoPaging              = ([bool]$fields['noPaging'] -or [bool]$fields['validateAccess'])
@@ -305,7 +311,9 @@ function AzAPICallBatch {
         #ends a work item that cannot continue: Stop throws (as AzAPICall does), Continue/ContinueQuiet mark it Failed
         param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][string]$reason)
         Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $($workItem.CurrentTask) - $reason - unhandledErrorAction: $($workItem.UnhandledErrorAction)" -logMessageForegroundColor 'DarkRed'
-        if (-not $results[$workItem.Id].Error) { setItemError -workItem $workItem -statusCode $results[$workItem.Id].StatusCode -message $reason }
+        #the reason is the message; the last server error (if any) stays as Body and Code
+        $previousError = $results[$workItem.Id].Error
+        setItemError -workItem $workItem -statusCode $results[$workItem.Id].StatusCode -errorBody $(if ($previousError) { $previousError.Body }) -message $reason
         if ($workItem.UnhandledErrorAction -eq 'Stop') {
             setFinal -workItem $workItem -outcome 'Failed' -resultFromCollection
             throw 'Error - check the last console output for details'
@@ -333,30 +341,82 @@ function AzAPICallBatch {
         return $singleCall
     }
 
+    function setFromCallInfo {
+        #StatusCode, Error and Tries of a request that AzAPICall finished, from its callInfo
+        param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][hashtable]$callInfo)
+        $itemResult = $results[$workItem.Id]
+        if ($null -ne $callInfo.StatusCode) { $itemResult.StatusCode = $callInfo.StatusCode }
+        if ($callInfo.ErrorBody -or $callInfo.Reason) {
+            setItemError -workItem $workItem -statusCode $callInfo.StatusCode -errorBody $callInfo.ErrorBody -message $callInfo.Reason
+        }
+        else {
+            $itemResult.Error = $null
+        }
+        $workItem.TryCounter += [int]$callInfo.Tries
+    }
+
+    function invokeAzAPICallForItem {
+        #AzAPICall for one request; an exception ends this request as Failed under Continue/ContinueQuiet (as the
+        #request's own result), and is passed on under Stop; returns $true when AzAPICall returned
+        param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][hashtable]$singleCall, [Parameter(Mandatory)][hashtable]$callInfo, [Parameter(Mandatory)][ref]$output)
+        try {
+            $output.Value = AzAPICall @singleCall -callInfo $callInfo
+            return $true
+        }
+        catch {
+            if ($workItem.UnhandledErrorAction -eq 'Stop') { throw }
+            $exceptionMessage = $_.Exception.Message
+            Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $($workItem.CurrentTask) - AzAPICall failed: $exceptionMessage - unhandledErrorAction: $($workItem.UnhandledErrorAction)" -logMessageForegroundColor 'DarkRed'
+            if ($null -ne $callInfo.StatusCode) { $results[$workItem.Id].StatusCode = $callInfo.StatusCode }
+            setItemError -workItem $workItem -statusCode $callInfo.StatusCode -errorBody $callInfo.ErrorBody -message $exceptionMessage
+            $workItem.TryCounter += [int]$callInfo.Tries
+            setFinal -workItem $workItem -outcome 'Failed' -resultFromCollection
+            return $false
+        }
+    }
+
     function invokeSingleCall {
         #the whole request as one AzAPICall call: full parity, any endpoint, any listenOn
         param ([Parameter(Mandatory)][hashtable]$workItem)
         $singleCall = getSingleCallParameters -workItem $workItem
         $itemResult = $results[$workItem.Id]
         $itemResult.Via = 'Single'
-        $itemResult.Result = AzAPICall @singleCall
-        setFinal -workItem $workItem -outcome 'Single'
+        $callInfo = @{}
+        $output = $null
+        if (-not (invokeAzAPICallForItem -workItem $workItem -singleCall $singleCall -callInfo $callInfo -output ([ref]$output))) { return }
+        $itemResult.Result = $output
+        setFromCallInfo -workItem $workItem -callInfo $callInfo
+        $workItem.Pages = [int]$callInfo.Pages
+        setFinal -workItem $workItem -outcome $callInfo.Outcome
     }
 
     function invokeTailHandOff {
         #the remaining pages of a request that already has pages: AzAPICall with listenOn Raw returns one response per page
         param ([Parameter(Mandatory)][hashtable]$workItem)
+        if ($workItem.IsResourceGraph) {
+            #a repeated skip token makes AzAPICall restart the query from its first page, which would duplicate the rows
+            #collected so far: the whole query is sent again with AzAPICall instead
+            debugAzAPICallBatch -debugMessage "[$($workItem.Id)] Azure Resource Graph query sent again as a whole via AzAPICall"
+            $workItem.Collection = [System.Collections.ArrayList]@()
+            $workItem.Pages = 0
+            $workItem.Uri = $workItem.OriginalUri
+            $workItem.Body = $workItem.OriginalBody
+            invokeSingleCall -workItem $workItem
+            return
+        }
         debugAzAPICallBatch -debugMessage "[$($workItem.Id)] remaining pages via AzAPICall: $($workItem.Uri)"
         $singleCall = getSingleCallParameters -workItem $workItem
         $singleCall.listenOn = 'Raw'
         $singleCall.Remove('noPaging')
-        $pages = AzAPICall @singleCall
+        $callInfo = @{}
+        $pages = $null
+        if (-not (invokeAzAPICallForItem -workItem $workItem -singleCall $singleCall -callInfo $callInfo -output ([ref]$pages))) { return }
+        setFromCallInfo -workItem $workItem -callInfo $callInfo
         foreach ($page in @($pages)) {
             if ($null -eq $page) { continue }
             if ($page.PSObject.Properties['StatusCode'] -and $page.PSObject.Properties['Content']) {
                 $pageContent = $page.Content
                 try { $pageContent = $page.Content | ConvertFrom-Json -ErrorAction Stop } catch { $pageContent = $page.Content }
-                $results[$workItem.Id].StatusCode = [int]$page.StatusCode
                 $workItem.Pages++
                 $null = azAPICallAddResponseToCollection -listenOn $workItem.ListenOn -collection $workItem.Collection -content $pageContent -rawResponse $page -isResourceGraph $workItem.IsResourceGraph
             }
@@ -367,7 +427,8 @@ function AzAPICallBatch {
                 return
             }
         }
-        setFinal -workItem $workItem -outcome 'Success' -resultFromCollection
+        #a page that failed under Continue/ContinueQuiet or was skipped (skipOnErrorCode) ends the list early
+        setFinal -workItem $workItem -outcome $callInfo.Outcome -resultFromCollection
     }
 
     function invokeItemErrorHandler {
@@ -401,6 +462,8 @@ function AzAPICallBatch {
 
         #region success
         if ($status -ge 200 -and $status -le 204) {
+            #an error of an earlier attempt does not describe a request that succeeded
+            $itemResult.Error = $null
             $workItem.RetryState.TokenRefresh = 0
             $workItem.RetryState.Throttle = 0
             if ($workItem.IsResourceGraph -and $useSharedCooldown) {
@@ -817,10 +880,14 @@ function AzAPICallBatch {
         $envelopeStopwatch.Stop()
 
         if ($failure) {
-            $batchState.ARMBatchOuterFailures++
-            if ($batchState.ARMBatchOuterFailures -ge 2 -and -not $batchState.ARMBatchDisabled) {
-                $batchState.ARMBatchDisabled = $true
-                Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $currentTask - ARM /batch failed $($batchState.ARMBatchOuterFailures) times in a row - ARM batching is switched off for this session; ARM requests are sent one by one" -logMessageForegroundColor 'Yellow'
+            #JSON keys that differ only by case in one item's content make the whole envelope unreadable: the content's
+            #fault, not ARM /batch's, so it does not count toward switching ARM batching off
+            if ($failure -notlike '*different casing*') {
+                $batchState.ARMBatchOuterFailures++
+                if ($batchState.ARMBatchOuterFailures -ge 2 -and -not $batchState.ARMBatchDisabled) {
+                    $batchState.ARMBatchDisabled = $true
+                    Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $currentTask - ARM /batch failed $($batchState.ARMBatchOuterFailures) times in a row - ARM batching is switched off for this session; ARM requests are sent one by one" -logMessageForegroundColor 'Yellow'
+                }
             }
             useEnvelopeFallback -chunk $chunk -what 'ARM /batch' -reason $failure -fallbackToSingleCalls $fallbackToSingleCalls
             return
@@ -862,7 +929,7 @@ function AzAPICallBatch {
         $round++
         foreach ($endpoint in $tokenRefreshEndpoints) {
             Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $currentTask - requesting new bearer token ($endpoint)"
-            createBearerToken -targetEndPoint $endpoint -AzAPICallConfiguration $AzAPICallConfiguration
+            $null = createBearerToken -targetEndPoint $endpoint -AzAPICallConfiguration $AzAPICallConfiguration
         }
         $tokenRefreshEndpoints.Clear()
 
@@ -877,8 +944,11 @@ function AzAPICallBatch {
                     $groupItems = @($groupItems | Where-Object { $_ -notin $deferred })
                 }
             }
-            if ($routeGroup.Name -eq 'Single' -or $groupItems.Count -eq 1) {
-                #one request alone gains nothing from an envelope (also the long tail of a paged list)
+            #one request alone gains nothing from an envelope (also the long tail of a paged list); except the next page
+            #of an Azure Resource Graph query, which stays in an envelope (AzAPICall would restart a query whose skip
+            #token repeats from its first page)
+            $nextResourceGraphPageAlone = $routeGroup.Name -eq 'ARMBatch' -and $groupItems.Count -eq 1 -and $groupItems[0].IsResourceGraph -and $groupItems[0].Pages -gt 0
+            if ($routeGroup.Name -eq 'Single' -or ($groupItems.Count -eq 1 -and -not $nextResourceGraphPageAlone)) {
                 foreach ($workItem in $groupItems) {
                     if ($workItem.Pages -gt 0) { invokeTailHandOff -workItem $workItem } else { invokeSingleCall -workItem $workItem }
                 }

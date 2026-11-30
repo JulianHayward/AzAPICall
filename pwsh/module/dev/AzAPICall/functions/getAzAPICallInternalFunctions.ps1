@@ -6,6 +6,7 @@ function getAzAPICallInternalFunctions {
         'azAPICallAddResponseToCollection'
         'azAPICallGetNextPage'
         'azAPICallGetRetryAfterSeconds'
+        'azAPICallGetTargetEndpoint'
         'azAPICallGetThrottleScope'
         'azAPICallThrottle'
         'azAPICallUtcNowTicks'

@@ -139,7 +139,7 @@ $results['groupCount'].Result
 | Microsoft Graph `v1.0` or `beta`, `GET`, `listenOn` `Value`, `Content`, `ContentProperties` or `StatusCode` | `$batch` envelopes (one API version per envelope) |
 | Microsoft Graph read-only actions: `POST` with a body to `.../getByIds`, `.../getMemberGroups`, `.../getMemberObjects`, `.../checkMemberGroups` or `.../checkMemberObjects` (also with the `microsoft.graph.` prefix; `listenOn` as above) | `$batch` envelopes |
 | Azure Resource Manager `GET` on the global host (`listenOn` as above), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
-| Azure Resource Graph queries (`POST` with a body to `{ARM}/providers/Microsoft.ResourceGraph/resources`), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
+| Azure Resource Graph queries (`POST` with a body to `{ARM}/providers/Microsoft.ResourceGraph/...`, for example `/resources`), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
 | ARM read-only actions on the global host, **only with `-enableARMBatch`**: `POST` to `.../providers/Microsoft.PolicyInsights/policyStates/latest/summarize` (any scope), `/providers/Microsoft.Management/getEntities`, `/providers/Microsoft.Management/serviceGroups/{id}/listAncestors`, `/providers/Microsoft.Carbon/carbonEmissionReports` | ARM `/batch` envelopes |
 | Everything else: other endpoints, `Headers`, `Raw`, and **every other `POST`, `PUT`, `PATCH` and `DELETE`** | `AzAPICall`, one request at a time |
 
@@ -152,11 +152,11 @@ A request that is the only one left in a round is also sent with `AzAPICall`. Th
 | Property | Meaning |
 | --- | --- |
 | `Result` | What `AzAPICall` returns for this request. |
-| `Outcome` | `Success`; `Returned` (the error handler returned a value, for example `Request_ResourceNotFound`); `Skipped` (`skipOnErrorCode`); `Failed` (unhandled error under `Continue`/`ContinueQuiet`, or a retry budget ran out); `Single` (sent with `AzAPICall`). |
+| `Outcome` | `Success`; `Returned` (the error handler returned a value, for example `Request_ResourceNotFound`); `Skipped` (`skipOnErrorCode`); `Failed` (unhandled error under `Continue`/`ContinueQuiet`, or a retry budget ran out). The same for requests sent with `AzAPICall` (`Via` `Single`). |
 | `StatusCode`, `Error` | Last HTTP status of the request; error details (`StatusCode`, `Code`, `Message`, `Body`) when it was not successful. |
-| `Pages`, `Tries`, `Via` | Pages collected, attempts, and `GraphBatch`, `ARMBatch` or `Single`. |
+| `Pages`, `Tries`, `Via` | Pages collected, attempts (envelope attempts plus `AzAPICall` attempts), and `GraphBatch`, `ARMBatch` or `Single` (the route of the last attempt). `Error` is empty when the request succeeded, also after earlier failed attempts. |
 
-**Errors and retries** work per request as in `AzAPICall`: the same error rules, `Retry-After`, shared waits per quota and retry budgets (see [Throttling and retries](#throttling-and-retries)). With `-unhandledErrorAction Stop` (default), the first unhandled error throws and ends the call. Use `Continue` or `ContinueQuiet` (per call or per request) to get partial results and check `Outcome` and `Error`. If a whole envelope fails, its requests are sent one by one with `AzAPICall`; `-noFallback` marks them `Failed` instead.
+**Errors and retries** work per request as in `AzAPICall`: the same error rules, `Retry-After`, shared waits per quota and retry budgets (see [Throttling and retries](#throttling-and-retries)). With `-unhandledErrorAction Stop` (default), the first unhandled error throws and ends the call. Use `Continue` or `ContinueQuiet` (per call or per request) to get partial results and check `Outcome` and `Error`. If a whole envelope fails, its requests are sent one by one with `AzAPICall`; with `-noFallback` they end as unhandled errors instead (`Failed` under `Continue`/`ContinueQuiet`; with `Stop`, the first one throws). Under `Continue`/`ContinueQuiet`, an exception inside `AzAPICall` (for example a next link that keeps repeating) also ends only its own request as `Failed`; requests to an unknown host are rejected during validation, before anything is sent.
 
 **ARM batching (`-enableARMBatch`, opt-in):** Azure Resource Manager has a `/batch` endpoint that the Azure portal uses but that is **not a documented API**, so it is off by default:
 
@@ -182,11 +182,11 @@ A request that is the only one left in a round is also sent with `AzAPICall`. Th
 | [Monitor (ingest)](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/logs-ingestion-api-overview#rest-api-call) | `https://<dce-endpoint>.ingest.monitor.azure.com` | Suffix: `$azAPICallConf['azAPIEndpointUrls'].MonitorIngest` |
 | [Kusto (Azure Data Explorer)](https://learn.microsoft.com/en-us/kusto/api/rest/) | `https://<cluster>.<region>.kusto.windows.net` | Suffix: `$azAPICallConf['azAPIEndpointUrls'].Kusto`; use the full cluster URL for requests. |
 
-**Endpoint capabilities and limitations (1.4.2):**
+**Endpoint capabilities and limitations:**
 
 - **Key Vault:** The table's `https://vault.azure.net` value is the authentication audience, not a vault-specific request URL. Data-plane requests use `https://<vault-name>.vault.azure.net/...`. The current module does not recognize those vault-specific hosts, so Key Vault data-plane routing is not currently supported despite the configured audience.
-- **Storage:** Use `-listenOn Content` for XML response text or `-listenOn Raw` for the web response. The default `Value` mode does not extract Storage XML entries. XML listing responses containing `NextMarker` are currently logged but not followed; only the first page is returned. Callers must handle continuation explicitly.
-- **Kusto (Azure Data Explorer):** Requests to `https://<cluster>.<region>.kusto.windows.net/...` are recognized. The module derives the token audience from the cluster URL. When calling `createBearerToken` directly, supply `-targetEndPoint Kusto -TargetCluster 'https://<cluster>.<region>.kusto.windows.net'`. Host matching is currently hardcoded to `.kusto.windows.net`; other cloud suffixes are not supported automatically. The generic authentication-error refresh path also currently omits the required cluster argument.
+- **Storage:** Use `-listenOn Content` for XML response text or `-listenOn Raw` for the web response. The default `Value` mode does not extract Storage XML entries. XML listings are paged with `NextMarker` (2.1.0 and later): AzAPICall follows the marker until it is empty, and `-listenOn Content` then returns one XML string per page (an array when there is more than one page). Pass `-noPaging` to get the first page only, for example when your own code follows `NextMarker`.
+- **Kusto (Azure Data Explorer):** Requests to `https://<cluster>.<region>.kusto.windows.net/...` are recognized. The module derives the token audience from the cluster URL. When calling `createBearerToken` directly, supply `-targetEndPoint Kusto -TargetCluster 'https://<cluster>.<region>.kusto.windows.net'`. Host matching is currently hardcoded to `.kusto.windows.net`; other cloud suffixes are not supported automatically.
 - **Monitor ingestion:** Use the full ingestion endpoint supplied by Azure, with the configured `.MonitorIngest` suffix for the current cloud. Endpoint configuration does not imply that every service supports the same pagination or response format.
 
 To add an endpoint, review [setAzureEnvironment.ps1](pwsh/module/dev/AzAPICall/functions/setAzureEnvironment.ps1) and the host matching in [AzAPICall.ps1](pwsh/module/dev/AzAPICall/functions/AzAPICall.ps1).
@@ -232,7 +232,7 @@ Example: `AzAPICall -uri "https://management.azure.com/subscriptions?api-version
 
 ### Page sizes and pagination
 
-Page sizes are defined by each API, not by AzAPICall. `-noPaging` disables automatic continuation and returns only the first response page; it does not set the page size. Without this switch, the module follows supported `nextLink` and Resource Graph `$skipToken` responses. See the Storage limitation under [Supported endpoints](#supported-endpoints).
+Page sizes are defined by each API, not by AzAPICall. `-noPaging` disables automatic continuation and returns only the first response page; it does not set the page size. Without this switch, the module follows supported `nextLink`, Resource Graph `$skipToken` and Storage `NextMarker` responses. See the Storage notes under [Supported endpoints](#supported-endpoints).
 
 **Microsoft Graph:** For the [list groups API](https://learn.microsoft.com/en-us/graph/api/group-list), request up to 999 groups per page using `$top`. Escape the dollar sign in a double-quoted PowerShell URI:
 
@@ -268,7 +268,7 @@ The wait is shared with other requests on the same quota, including requests fro
 
 | Requests | Shared wait scope |
 | --- | --- |
-| Azure Resource Manager | per subscription (or tenant-level) and per read, write or delete (`POST` counts as a write, except `policyStates/latest/summarize`, which ARM counts as a read) |
+| Azure Resource Manager | per subscription (or tenant-level) and per read, write or delete (`POST` counts as a write, except `policyStates/latest/summarize`, which ARM counts as a read); the ARM `/batch` envelopes of `AzAPICallBatch` are a scope of their own |
 | Azure Resource Graph | one scope |
 | Cost Management query | one scope |
 | Microsoft Graph | per first path segment, for example `users` or `groups` |

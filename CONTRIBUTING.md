@@ -28,14 +28,15 @@ The [module loader](pwsh/module/dev/AzAPICall/AzAPICall.psm1) dot-sources the fi
 
 ### Internal helper functions
 
-Some callers do not import the module inside `ForEach-Object -Parallel` runspaces. They copy only the function texts returned by `getAzAPICallFunctions` (`AzAPICall`, `createBearerToken`, `getJWTDetails`, `Logging`) and pass the configuration with `$using:`. Any other module function that `AzAPICall` calls would be "not recognized" there.
+Some callers do not import the module inside `ForEach-Object -Parallel` runspaces. They copy only the function texts returned by `getAzAPICallFunctions` (`AzAPICall`, `AzAPICallBatch`, `createBearerToken`, `getJWTDetails`, `Logging`) and pass the configuration with `$using:`. Any other module function that `AzAPICall` or `AzAPICallBatch` calls would be "not recognized" there.
 
 Therefore:
 
-- `AzAPICall` calls internal helpers (`azAPICall*` functions, such as `azAPICallAddResponseToCollection`, `azAPICallGetNextPage`, `azAPICallThrottle`) only if they are listed in [getAzAPICallInternalFunctions](pwsh/module/dev/AzAPICall/functions/getAzAPICallInternalFunctions.ps1).
-- `initAzAPICall` stores their texts in `$AzAPICallConfiguration['AzAPICallInternalFunctions']`. At entry, `AzAPICall` defines any missing helper from there, in its own scope.
-- **When adding a helper, add it to that list**, keep it free of module-scope state, and add a test that runs it in a runspace with only the four function texts.
+- `AzAPICall` and `AzAPICallBatch` call internal helpers (`azAPICall*` functions, such as `azAPICallAddResponseToCollection`, `azAPICallGetNextPage`, `azAPICallGetTargetEndpoint`, `azAPICallThrottle`) only if they are listed in [getAzAPICallInternalFunctions](pwsh/module/dev/AzAPICall/functions/getAzAPICallInternalFunctions.ps1).
+- `initAzAPICall` stores their texts in `$AzAPICallConfiguration['AzAPICallInternalFunctions']`. At entry, `AzAPICall` and `AzAPICallBatch` define any missing helper from there, in their own scope.
+- **When adding a helper, add it to that list**, keep it free of module-scope state, and add a test that runs it in a runspace with only the function texts from `getAzAPICallFunctions`.
 - `azAPICallUtcNowTicks` is the only place the throttle logic reads the clock; tests replace it.
+- `AzAPICall` has a hidden parameter `-callInfo` (a hashtable) for `AzAPICallBatch`: `AzAPICall` fills it with how the call ended (`Outcome`, `StatusCode`, `Tries`, `Pages`, `ErrorBody`, `Reason`). **Every exit of `AzAPICall` (`return`, `break` out of the request loop) calls `setCallInfo` with its outcome first**; keep that when adding an exit.
 
 ### Error handler contract
 
