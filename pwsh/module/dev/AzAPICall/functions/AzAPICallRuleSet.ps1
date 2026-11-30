@@ -25,11 +25,7 @@ function AzAPICallErrorHandler {
         { $_ -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].MicrosoftGraph)/*/roleManagement/directory/roleAssignmentScheduleInstances*" } { $getMicrosoftGraphRoleAssignmentScheduleInstances = $true }
     }
 
-    if ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499 -or
-        #503/504 whose JSON error body has a code that no rule knows (answers without a body, or with a body that is not JSON,
-        #are retried by the rules at the end), for reads only: a write sent again could run twice (for example a Logs Ingestion POST)
-        (($actualStatusCode -eq 503 -or $actualStatusCode -eq 504) -and $catchResult -and $catchResult -isnot [string] -and
-        ($method -in @('GET', 'HEAD') -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))) {
+    if ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499) {
         $maxTries = 15
         if ($tryCounter -gt $maxTries) {
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: exit (after $maxTries tries)"
@@ -518,8 +514,8 @@ function AzAPICallErrorHandler {
         #estimated wait (pre-2.0.0 formulas); used when the response carries no Retry-After or honourRetryAfter is off
         $sleepSeconds = 10
         if ($actualStatusCode -eq 529) {
-            #exponential: 2, 4, 8, 16, 32, then 60 seconds
-            $sleepSeconds = [int][Math]::Min(60, [Math]::Pow(2, [Math]::Max(1, [int]$tryCounter)))
+            #exponential: 2, 4, 8, 16, 32, then 60 seconds (the exponent is capped: 2^31 would overflow [int])
+            $sleepSeconds = [int][Math]::Min(60.0, [Math]::Pow(2.0, [double][Math]::Min(6, [Math]::Max(1, [int]$tryCounter))))
             $throttleRuleId = '5b29e7a1'
         }
         elseif ($actualStatusCode -eq 429 -and $catchResult.error.code -eq 'OperationNotAllowed') {
@@ -740,6 +736,31 @@ function AzAPICallErrorHandler {
                 action            = 'refreshToken'
                 retryAfterSeconds = $sleepSeconds
                 tokenRefreshLimit = $maxTries
+            }
+            return $response
+        }
+    }
+
+    #503/504 with a JSON error body that no rule above took (answers without a body, or with a body that is not JSON, are
+    #retried below for any method), for reads only: a write sent again could run twice (for example a Logs Ingestion POST).
+    #Reads: GET, HEAD, the POSTs listed in azAPICallGetReadOnlyPostKind, and the envelopes of AzAPICallBatch (they carry reads only)
+    elseif (($actualStatusCode -eq 503 -or $actualStatusCode -eq 504) -and $catchResult -and $catchResult -isnot [string] -and
+        ($method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration))))) {
+        $maxTries = 15
+        if ($tryCounter -gt $maxTries) {
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: exit (after $maxTries tries)"
+            $exitMsg = "AzAPICall: exit (after $maxTries tries)"
+        }
+        else {
+            $sleepSeconds = $tryCounter
+            if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSeconds) {
+                $sleepSeconds = $retryAfterSeconds
+            }
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: try again in $sleepSeconds second(s)"
+            $doRetry = $true
+            $response = @{
+                action            = 'retry' #break or return or returnCollection or retry
+                retryAfterSeconds = $sleepSeconds
             }
             return $response
         }

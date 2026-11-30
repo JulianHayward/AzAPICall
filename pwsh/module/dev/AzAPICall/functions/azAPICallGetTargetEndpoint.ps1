@@ -12,6 +12,9 @@ function azAPICallGetTargetEndpoint {
     )
 
     $uriSplitted = $uri.split('/')
+    #host and port only: without a path, the text up to the third slash also holds the query or fragment, which must not
+    #decide the endpoint (and so which token is sent), for example 'https://example.org?x=.metrics.monitor.azure.com'
+    $uriSplitted[2] = ($uriSplitted[2] -split '[?#]', 2)[0]
     if ($AzAPICallConfiguration['azAPIEndpointUrls'].Storage.where({ [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($_))" })) {
         return 'Storage'
     }

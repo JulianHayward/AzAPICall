@@ -419,6 +419,11 @@ function AzAPICall {
                             return 'ResourceUnavailable'
                         }
                     }
+                    elseif ($actualStatusCode -eq 429 -or $actualStatusCode -eq 529) {
+                        #throttling whose body is not JSON (for example a gateway's text or HTML page): the error handler's
+                        #throttle rule matches on the status alone, so it waits (Retry-After, shared cool-down) as for a JSON body
+                        $tryCounterUnexpectedError--
+                    }
                     else {
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) $($rawException)"
                         $unexpectedError = $true

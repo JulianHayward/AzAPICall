@@ -40,8 +40,8 @@ function AzAPICallBatch {
     Ordered dictionary in input order: id -> [PSCustomObject]@{ Id; Uri; Result; Outcome; StatusCode; Error; Pages; Tries; Via }
     Result is what AzAPICall returns. Outcome: Success, Returned (error handler returned a value), Skipped (skipOnErrorCode),
     Failed (unhandled error under Continue/ContinueQuiet, or a retry budget ran out); also for requests sent with
-    AzAPICall (Via 'Single'). Via is the route of the last attempt. Error is empty when the last answer was a success
-    (2xx); with listenOn StatusCode, a non-2xx status gives Outcome 'Success' with Error filled. Pages counts the
+    AzAPICall (Via 'Single'). Via is the route of the last attempt. Error is empty when the request succeeded with a 2xx
+    answer, and filled when it ended Returned, Skipped or Failed (also after a 2xx answer); with listenOn StatusCode, a non-2xx status gives Outcome 'Success' with Error filled. Pages counts the
     pages in Result.
     #>
     [CmdletBinding()]
@@ -566,7 +566,8 @@ function AzAPICallBatch {
         }
         setItemError -workItem $workItem -statusCode $status -errorBody $catchResult
 
-        if ($nonJsonError) {
+        #throttling (429, 529) with a body that is not JSON goes to the error handler, as in AzAPICall
+        if ($nonJsonError -and $status -ne 429 -and $status -ne 529) {
             #as AzAPICall's unexpected-error path: up to 6 retries after 1, 1, 2, 4, 8, 16 seconds
             $workItem.UnexpectedErrorCount++
             if ($workItem.UnexpectedErrorCount -lt 7) {
@@ -757,6 +758,8 @@ function AzAPICallBatch {
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
             currentTask            = "AzAPICallBatch envelope: Microsoft Graph $version `$batch ($($chunk.Count) requests, round $round) [$currentTask]"
+            #the envelope carries reads only: the error handler may retry it on a 503/504 like a GET
+            internalCallInfo       = @{ ReadOnlyEnvelope = $true }
         }
         $envelope = $null
         $envelopeError = $null
@@ -863,6 +866,8 @@ function AzAPICallBatch {
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
             currentTask            = "AzAPICallBatch envelope: ARM /batch ($($chunk.Count) requests, round $round) [$currentTask]"
+            #the envelope carries reads only: the error handler may retry it on a 503/504 like a GET
+            internalCallInfo       = @{ ReadOnlyEnvelope = $true }
         }
         $envelopeStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         $failure = $null
