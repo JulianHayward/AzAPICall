@@ -12,7 +12,8 @@ function AzAPICallBatch {
     each item still counts against the service's limits.
 
     .PARAMETER requests
-    Hashtables or objects with: id (required, unique), uri (required, absolute https), and optionally method, body,
+    Hashtables or objects with: id (required, unique string; the result is indexed by it), uri (required, absolute https),
+    and optionally method, body (must be JSON for requests that can travel in an envelope),
     listenOn, consistencyLevel, noPaging, validateAccess, skipOnErrorCode, currentTask, unhandledErrorAction, caller,
     saResourceGroupName (same meaning as the AzAPICall parameters).
 
@@ -39,7 +40,9 @@ function AzAPICallBatch {
     Ordered dictionary in input order: id -> [PSCustomObject]@{ Id; Uri; Result; Outcome; StatusCode; Error; Pages; Tries; Via }
     Result is what AzAPICall returns. Outcome: Success, Returned (error handler returned a value), Skipped (skipOnErrorCode),
     Failed (unhandled error under Continue/ContinueQuiet, or a retry budget ran out); also for requests sent with
-    AzAPICall (Via 'Single'). Error is empty when the request succeeded.
+    AzAPICall (Via 'Single'). Via is the route of the last attempt. Error is empty when the last answer was a success
+    (2xx); with listenOn StatusCode, a non-2xx status gives Outcome 'Success' with Error filled. Pages counts the
+    pages in Result.
     #>
     [CmdletBinding()]
     param (
@@ -160,6 +163,8 @@ function AzAPICallBatch {
             if ($fieldName -notin $knownFields) { throw "Error - AzAPICallBatch: $requestLabel has an unknown field '$fieldName' (known: $($knownFields -join ', '))" }
         }
         if ([string]::IsNullOrWhiteSpace([string]$fields['id'])) { throw "Error - AzAPICallBatch: $requestLabel has no id" }
+        #the result is indexed by id: an [int] index on an ordered dictionary selects by position, not by key
+        if ($fields['id'] -isnot [string]) { throw "Error - AzAPICallBatch: $requestLabel has an id of type [$($fields['id'].GetType().Name)]; ids must be strings (the result is indexed by id)" }
         $id = [string]$fields['id']
         if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$id'" }
         if ([string]$fields['uri'] -notlike 'https://*') { throw "Error - AzAPICallBatch: request '$id' needs an absolute https uri (got: '$($fields['uri'])')" }
@@ -170,15 +175,15 @@ function AzAPICallBatch {
         if ($itemListenOn -notin $validListenOn) { throw "Error - AzAPICallBatch: request '$id' has an invalid listenOn '$itemListenOn' (valid: $($validListenOn -join ', '))" }
         $itemUnhandledErrorAction = if ($fields['unhandledErrorAction']) { [string]$fields['unhandledErrorAction'] } else { $unhandledErrorAction }
         if ($itemUnhandledErrorAction -notin @('Stop', 'Continue', 'ContinueQuiet')) { throw "Error - AzAPICallBatch: request '$id' has an invalid unhandledErrorAction '$itemUnhandledErrorAction'" }
-        if ($fields['body']) {
-            try { $null = [string]$fields['body'] | ConvertFrom-Json -ErrorAction Stop }
-            catch { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
-        }
-
         $itemMethod = if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' }
         $isResourceGraph = [bool]($armUrl -and [string]$fields['uri'] -like "$armUrl/providers/Microsoft.ResourceGraph/*")
         $isGraphReadOnlyPost = [bool]($graphUrl -and $itemMethod -eq 'POST' -and $fields['body'] -and [string]$fields['uri'] -match $graphReadOnlyActionPattern)
         $isArmReadOnlyPost = [bool]($armUrl -and $itemMethod -eq 'POST' -and [string]$fields['uri'] -match $armReadOnlyActionPattern)
+        if ($fields['body'] -and ($isResourceGraph -or $isGraphReadOnlyPost -or $isArmReadOnlyPost)) {
+            #a body that can travel in an envelope is embedded as is, so it must be JSON (other bodies go to AzAPICall unchanged)
+            try { $null = [string]$fields['body'] | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
+            catch { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
+        }
         if ($itemMethod -ne 'GET' -and -not $isResourceGraph -and -not $isGraphReadOnlyPost -and -not $isArmReadOnlyPost) {
             debugAzAPICallBatch -debugMessage "[$id] $itemMethod is sent once with AzAPICall (only GET, Azure Resource Graph queries and read-only actions travel in envelopes)"
         }
@@ -346,7 +351,9 @@ function AzAPICallBatch {
         param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][hashtable]$callInfo)
         $itemResult = $results[$workItem.Id]
         if ($null -ne $callInfo.StatusCode) { $itemResult.StatusCode = $callInfo.StatusCode }
-        if ($callInfo.ErrorBody -or $callInfo.Reason) {
+        #as in the envelope route: an error object whenever the last answer was not a success, or the request did not succeed
+        $lastAnswerFailed = $null -ne $callInfo.StatusCode -and $callInfo.StatusCode -notin 200..204
+        if ($callInfo.ErrorBody -or $callInfo.Reason -or $lastAnswerFailed -or $callInfo.Outcome -in @('Failed', 'Skipped', 'Returned')) {
             setItemError -workItem $workItem -statusCode $callInfo.StatusCode -errorBody $callInfo.ErrorBody -message $callInfo.Reason
         }
         else {
@@ -360,7 +367,7 @@ function AzAPICallBatch {
         #request's own result), and is passed on under Stop; returns $true when AzAPICall returned
         param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][hashtable]$singleCall, [Parameter(Mandatory)][hashtable]$callInfo, [Parameter(Mandatory)][ref]$output)
         try {
-            $output.Value = AzAPICall @singleCall -callInfo $callInfo
+            $output.Value = AzAPICall @singleCall -internalCallInfo $callInfo
             return $true
         }
         catch {
@@ -405,6 +412,7 @@ function AzAPICallBatch {
             return
         }
         debugAzAPICallBatch -debugMessage "[$($workItem.Id)] remaining pages via AzAPICall: $($workItem.Uri)"
+        $results[$workItem.Id].Via = 'Single'
         $singleCall = getSingleCallParameters -workItem $workItem
         $singleCall.listenOn = 'Raw'
         $singleCall.Remove('noPaging')
@@ -510,6 +518,7 @@ function AzAPICallBatch {
                     $workItem.DuplicateLinkRestarts++
                     debugAzAPICallBatch -debugMessage "[$($workItem.Id)] skip token equals the previous one - re-starting (#$($workItem.DuplicateLinkRestarts))"
                     $workItem.Collection = [System.Collections.ArrayList]@()
+                    $workItem.Pages = 0
                 }
                 $workItem.Body = $nextPage.body
                 $workItem.NextIsPage = $true
@@ -524,6 +533,7 @@ function AzAPICallBatch {
                     $workItem.DuplicateLinkRestarts++
                     Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $($workItem.CurrentTask) - next page link equals the request uri - re-starting (#$($workItem.DuplicateLinkRestarts)) in 10 seconds"
                     $workItem.Collection = [System.Collections.ArrayList]@()
+                    $workItem.Pages = 0
                     $workItem.Uri = $workItem.OriginalUri
                     $workItem.NotBeforeTicks = $nowTicks + 10 * [TimeSpan]::TicksPerSecond
                 }
@@ -748,7 +758,7 @@ function AzAPICallBatch {
             listenOn               = 'Content'
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
-            currentTask            = "$currentTask - Microsoft Graph $version `$batch ($($chunk.Count) requests, round $round)"
+            currentTask            = "AzAPICallBatch envelope: Microsoft Graph $version `$batch ($($chunk.Count) requests, round $round) [$currentTask]"
         }
         $envelope = $null
         $envelopeError = $null
@@ -805,7 +815,7 @@ function AzAPICallBatch {
             listenOn               = 'Raw'
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
-            currentTask            = "$currentTask - ARM /batch result (round $round)"
+            currentTask            = "AzAPICallBatch envelope: ARM /batch result (round $round) [$currentTask]"
         }
         while ($true) {
             $poll = getRawResponseParts -response (AzAPICall @pollCall -uri $location)
@@ -854,7 +864,7 @@ function AzAPICallBatch {
             listenOn               = 'Raw'
             noPaging               = $true
             unhandledErrorAction   = 'ContinueQuiet'
-            currentTask            = "$currentTask - ARM /batch ($($chunk.Count) requests, round $round)"
+            currentTask            = "AzAPICallBatch envelope: ARM /batch ($($chunk.Count) requests, round $round) [$currentTask]"
         }
         $envelopeStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         $failure = $null
@@ -959,6 +969,10 @@ function AzAPICallBatch {
             for ($offset = 0; $offset -lt $groupItems.Count; $offset += $chunkSize) {
                 $chunk = @($groupItems[$offset..([Math]::Min($offset + $chunkSize, $groupItems.Count) - 1)])
                 if ($routeGroup.Name -eq 'ARMBatch') {
+                    if ($batchState.ARMBatchDisabled) {
+                        #the circuit breaker tripped in this round: the remaining requests are routed again ('Single') in the next round
+                        break
+                    }
                     invokeARMEnvelope -chunk $chunk -fallbackToSingleCalls (-not $noFallback) -pollTimeoutSeconds $armBatchPollTimeoutSeconds
                 }
                 else {

@@ -1,4 +1,4 @@
-﻿function AzAPICall {
+function AzAPICall {
     <#
     .SYNOPSIS
     Short description
@@ -109,7 +109,7 @@
         #internal (AzAPICallBatch): filled with how the call ended (Outcome, StatusCode, Tries, Pages, ErrorBody, Reason)
         [Parameter(DontShow)]
         [hashtable]
-        $callInfo
+        $internalCallInfo
     )
 
     #internal helper functions: defined in the module; in a runspace that only has the AzAPICall function text
@@ -186,19 +186,19 @@
     $initialUri = $uri
     #internal (AzAPICallBatch): how this call ended; Outcome Success, Returned (a value returned instead of the
     #result), Skipped (skipOnErrorCode) or Failed (unhandled error under Continue/ContinueQuiet, or a budget ran out)
-    if ($null -ne $callInfo) {
-        $callInfo.Outcome = $null
-        $callInfo.StatusCode = $null
-        $callInfo.Tries = 0
-        $callInfo.Pages = 0
-        $callInfo.ErrorBody = $null
-        $callInfo.Reason = $null
+    if ($null -ne $internalCallInfo) {
+        $internalCallInfo.Outcome = $null
+        $internalCallInfo.StatusCode = $null
+        $internalCallInfo.Tries = 0
+        $internalCallInfo.Pages = 0
+        $internalCallInfo.ErrorBody = $null
+        $internalCallInfo.Reason = $null
     }
     function setCallInfo {
         param ([Parameter(Mandatory)][string]$outcome, [string]$reason)
-        if ($null -ne $callInfo) {
-            $callInfo.Outcome = $outcome
-            if ($reason) { $callInfo.Reason = $reason }
+        if ($null -ne $internalCallInfo) {
+            $internalCallInfo.Outcome = $outcome
+            if ($reason) { $internalCallInfo.Reason = $reason }
         }
     }
     $restartDueToDuplicateNextlinkCounter = 0
@@ -239,18 +239,18 @@
         if ($targetEndpoint -eq 'Kusto') {
             $targetCluster = "$($uriSplitted[0])//$($uriSplitted[2])"
             if (-not $AzAPICallConfiguration['htBearerAccessToken'].($targetCluster)) {
-                createBearerToken -targetEndPoint $targetEndpoint -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
+                $null = createBearerToken -targetEndPoint $targetEndpoint -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
             }
         }
         else {
             if ($targetEndPoint -like 'ARM*' -and $targetEndPoint -ne 'ARM') {
                 if (-not $AzAPICallConfiguration['htBearerAccessToken'].ARM) {
-                    createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
+                    $null = createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
                 }
             }
             else {
                 if (-not $AzAPICallConfiguration['htBearerAccessToken'].($targetEndpoint)) {
-                    createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                    $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                 }
             }
         }
@@ -378,7 +378,7 @@
                             }
                         }
                         Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - try #$tryCounter; returned: (StatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))) '$($catchResult.error.code)' | '$($catchResult.error.message)' - requesting new bearer token ($targetEndpoint)"
-                        createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                        $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                         Start-Sleep -Seconds 2
                         $saTokenRefreshed = $true
                         $notTryCounter = $true
@@ -435,11 +435,11 @@
 
         #API Call Tracking
         $tstmp = (Get-Date -Format 'yyyyMMddHHmmssms')
-        if ($null -ne $callInfo) {
+        if ($null -ne $internalCallInfo) {
             #internal (AzAPICallBatch): last status, attempts and error body of this call
-            $callInfo.StatusCode = $actualStatusCode
-            $callInfo.Tries = $tryCounter
-            $callInfo.ErrorBody = $(if ($actualStatusCode -in 200..204) { $null } else { $catchResult })
+            $internalCallInfo.StatusCode = $actualStatusCode
+            $internalCallInfo.Tries = $tryCounter
+            $internalCallInfo.ErrorBody = $(if ($actualStatusCode -in 200..204) { $null } else { $catchResult })
         }
         $null = $AzApiCallConfiguration['arrayAPICallTracking'].Add([PSCustomObject]@{
                 CurrentTask                          = $currentTask
@@ -508,13 +508,13 @@
                                 Start-Sleep -Milliseconds ([int]([double]$AzAPICallErrorHandlerResponse.retryAfterSeconds * 1000))
                             }
                             if ($targetEndpoint -eq 'Kusto') {
-                                createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
+                                $null = createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
                             }
                             elseif ($targetEndpoint -like 'ARM*') {
-                                createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
+                                $null = createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
                             }
                             else {
-                                createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                                $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                             }
                         }
                         elseif ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
@@ -659,7 +659,7 @@
                         isResourceGraph = ($uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*")
                     }
                     debugAzAPICall -debugMessage (azAPICallAddResponseToCollection @addResponseSplat)
-                    if ($null -ne $callInfo) { $callInfo.Pages++ }
+                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages++ }
 
                     $isMore = $false
                     if (-not $noPaging) {
@@ -683,6 +683,7 @@
                                     debugAzAPICall -debugMessage "skipTokenLog: `$skipToken: $($nextPage.skipToken) is equal to previous skipToken"
                                     debugAzAPICall -debugMessage 'skipTokenLog: re-starting'
                                     $apiCallResultsCollection = [System.Collections.ArrayList]@()
+                                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages = 0 }
                                 }
                             }
                             if ($null -ne $nextPage.body) {
@@ -709,6 +710,7 @@
                                     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: re-starting (#$($restartDueToDuplicateNextlinkCounter)) '$currentTask'"
                                     $apiCallResultsCollection = [System.Collections.ArrayList]@()
                                     $uri = $initialUri
+                                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages = 0 }
                                     Start-Sleep -Seconds 10
                                 }
                             }
@@ -792,6 +794,6 @@
         ($actualStatusCode -in 200..204 -and -not $isMore ) -or
         ($Method -eq 'HEAD' -and $actualStatusCode -eq 404)
     )
-    if ($null -ne $callInfo -and -not $callInfo.Outcome) { $callInfo.Outcome = 'Success' }
+    if ($null -ne $internalCallInfo -and -not $internalCallInfo.Outcome) { $internalCallInfo.Outcome = 'Success' }
     azAPICallUnroll -collection $apiCallResultsCollection
 }

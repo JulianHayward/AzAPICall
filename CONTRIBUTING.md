@@ -36,7 +36,7 @@ Therefore:
 - `initAzAPICall` stores their texts in `$AzAPICallConfiguration['AzAPICallInternalFunctions']`. At entry, `AzAPICall` and `AzAPICallBatch` define any missing helper from there, in their own scope.
 - **When adding a helper, add it to that list**, keep it free of module-scope state, and add a test that runs it in a runspace with only the function texts from `getAzAPICallFunctions`.
 - `azAPICallUtcNowTicks` is the only place the throttle logic reads the clock; tests replace it.
-- `AzAPICall` has a hidden parameter `-callInfo` (a hashtable) for `AzAPICallBatch`: `AzAPICall` fills it with how the call ended (`Outcome`, `StatusCode`, `Tries`, `Pages`, `ErrorBody`, `Reason`). **Every exit of `AzAPICall` (`return`, `break` out of the request loop) calls `setCallInfo` with its outcome first**; keep that when adding an exit.
+- `AzAPICall` has a hidden parameter `-internalCallInfo` (a hashtable; named so that no prefix of it collides with another parameter, for example `-cal` for `-caller`) for `AzAPICallBatch`: `AzAPICall` fills it with how the call ended (`Outcome`, `StatusCode`, `Tries`, `Pages`, `ErrorBody`, `Reason`). **Every exit of `AzAPICall` (`return`, `break` out of the request loop) calls `setCallInfo` with its outcome first**; keep that when adding an exit.
 
 ### Error handler contract
 

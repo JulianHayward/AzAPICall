@@ -11,11 +11,13 @@
 - **Azure Resource Manager (opt-in, `-enableARMBatch`):** `GET` requests, Azure Resource Graph queries and the read-only actions `policyStates/latest/summarize` (any scope), `Microsoft.Management/getEntities`, `serviceGroups/{id}/listAncestors` and `Microsoft.Carbon/carbonEmissionReports` (`POST`) to the global ARM host travel in ARM `/batch` envelopes. ARM `/batch` is used by the Azure portal but is **not a documented API**:
   - Only the configured global host is used; regional hosts would make ARM reject the whole envelope.
   - Asynchronous results (`202`, more than 20 requests per envelope) are polled.
-  - Two failed envelopes in a row switch ARM batching off for the session (`$azAPICallConf['batchState']`).
-- **Everything else** (other endpoints, `listenOn Headers` and `Raw`), and a request left alone in a round, is sent with `AzAPICall`.
+  - Two failed envelopes in a row switch ARM batching off for the session (`$azAPICallConf['batchState']`), also for the ARM requests of the running call that were not sent yet.
+- **Everything else** (other endpoints, `listenOn Headers` and `Raw`), and a request that is the only one of its envelope type in a round, is sent with `AzAPICall`. Exception: the next page of an Azure Resource Graph query stays in an envelope.
+- **Requests:** `id` must be a unique string (the result is indexed by it). A body must be JSON only when the request can travel in an envelope.
+- **Envelope requests have their own task name** (`AzAPICallBatch envelope: ...`), so error rules keyed on the caller's `-currentTask` (for example `Getting Resource Properties*`) do not apply to the envelope itself.
 - **Per request, the same behaviour as `AzAPICall`:** output shape, paging (next pages of several lists travel together), error rules, `Retry-After`, shared waits per quota, retry budgets, token refresh, `skipOnErrorCode`, `listenOn StatusCode`, and `unhandledErrorAction`.
   - With `Stop` (default), the first unhandled error throws.
-  - With `Continue` or `ContinueQuiet`, each result carries `Outcome` (`Success`, `Returned`, `Skipped`, `Failed`; also for requests sent with `AzAPICall`) and `Error` (empty when the request succeeded). An exception inside `AzAPICall` ends only its own request.
+  - With `Continue` or `ContinueQuiet`, each result carries `Outcome` (`Success`, `Returned`, `Skipped`, `Failed`; also for requests sent with `AzAPICall`) and `Error` (empty after a 2xx answer; filled for a non-2xx status also under `listenOn StatusCode`). An exception inside `AzAPICall` ends only its own request.
   - Requests to a host AzAPICall does not know are rejected during validation, before anything is sent.
 - **Resilience:** a failed envelope's requests are sent one by one (with `-noFallback` they end as unhandled errors instead). Requests missing from a response twice are sent one by one.
 - **Azure Resource Graph pacing:** at most 15 queries per round (`batchState.ARGQueriesPerRound`). When the per-user quota is used up, the next round waits for its reset.
