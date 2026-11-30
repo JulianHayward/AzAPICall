@@ -18,6 +18,7 @@ What changed: [2.0.0 → 2.1.0](CHANGE_SUMMARY_2.0.0-2.1.0.md) (`AzAPICallBatch`
       - [Example for Azure Resource Manager](#example-for-azure-resource-manager)
   - [Public functions](#public-functions)
   - [AzAPICallBatch](#azapicallbatch)
+    - [AzAPICallBatch examples](#azapicallbatch-examples)
   - [Supported endpoints](#supported-endpoints)
   - [General Parameters](#general-parameters)
   - [AzAPICall Parameters](#azapicall-parameters)
@@ -179,6 +180,67 @@ A request that is the only one of its envelope type in a round (Microsoft Graph 
 **When batching pays off:** with many small reads, for example per-object Microsoft Graph requests. Measured: 6,150 per-object Graph requests (owners, app role assignments, `getMemberGroups` and others for 1,230 service principals) took 77 to 127 seconds as one `AzAPICall` each in 25 to 100 runspaces, and 13 to 15 seconds with `AzAPICallBatch` in 10 runspaces of 300 requests each (308 HTTP calls). With few requests, or with long paged lists, single calls in parallel runspaces can be faster: the envelopes of a round are sent one after another, and each waits for its slowest request. Split large inputs over a few runspaces, one `AzAPICallBatch` call each.
 
 **Tracking:** each envelope is one record in `$azAPICallConf['arrayAPICallTracking']`, with a `CurrentTask` that starts with `AzAPICallBatch envelope:` (the envelope request has its own task name, so error rules that match a caller's task name apply to the caller's requests, not to the envelope). Each request inside an envelope adds a record to `$azAPICallConf['arrayAPICallTrackingBatchItems']`, with the same properties plus `BatchItemId`, `BatchRound`, `BatchUri` and `Via`.
+
+### AzAPICallBatch examples
+
+**Per-object Microsoft Graph reads, with results checked per request.** `getMemberGroups` is a read-only `POST` and travels in the envelopes too. With `ContinueQuiet`, an error ends only its own request:
+
+```POWERSHELL
+$graph = $azAPICallConf['azAPIEndpointUrls'].MicrosoftGraph
+$requests = foreach ($spId in $servicePrincipalIds) {
+    @{ id = "owners:$spId"; uri = "$graph/v1.0/servicePrincipals/$spId/owners?`$select=id,displayName" }
+    @{ id = "memberOf:$spId"; uri = "$graph/v1.0/servicePrincipals/$spId/getMemberGroups"; method = 'POST'; body = '{"securityEnabledOnly":false}' }
+}
+$results = AzAPICallBatch -requests @($requests) -AzAPICallConfiguration $azAPICallConf -unhandledErrorAction ContinueQuiet -currentTask 'Service principal details'
+
+foreach ($entry in $results.GetEnumerator()) {
+    $item = $entry.Value
+    switch ($item.Outcome) {
+        'Success' { <# $item.Result is what AzAPICall returns: the owners, or the group ids #> }
+        'Returned' { <# an error rule returned a value, for example 'Request_ResourceNotFound' for a deleted object; $item.Result holds it #> }
+        'Failed' { Write-Warning "$($entry.Key): $($item.StatusCode) $($item.Error.Code) $($item.Error.Message)" }
+    }
+}
+```
+
+**Azure Resource Manager, Azure Resource Graph and Policy summaries in ARM envelopes** (opt-in with `-enableARMBatch`). Resource Graph rows are returned with `listenOn = 'Content'`, as with `AzAPICall`; every page of the query is fetched:
+
+```POWERSHELL
+$arm = $azAPICallConf['azAPIEndpointUrls'].ARM
+$query = @{ query = "resources | where type =~ 'microsoft.compute/virtualmachines' | project id, name, location"; options = @{ '$top' = 1000 } } | ConvertTo-Json -Depth 5 -Compress
+$requests = @(
+    foreach ($subscriptionId in $subscriptionIds) {
+        @{ id = "resourceGroups:$subscriptionId"; uri = "$arm/subscriptions/$subscriptionId/resourcegroups?api-version=2021-04-01" }
+        @{ id = "policy:$subscriptionId"; uri = "$arm/subscriptions/$subscriptionId/providers/Microsoft.PolicyInsights/policyStates/latest/summarize?api-version=2019-10-01"; method = 'POST' }
+    }
+    @{ id = 'virtualMachines'; uri = "$arm/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01"; method = 'POST'; body = $query; listenOn = 'Content' }
+)
+$results = AzAPICallBatch -requests $requests -AzAPICallConfiguration $azAPICallConf -enableARMBatch -currentTask 'ARM inventory'
+$results['virtualMachines'].Result                 # all rows
+$results.Values | Group-Object Via -NoElement      # how the requests were sent: ARMBatch or Single
+```
+
+**Large inputs in parallel runspaces.** Split the input into chunks and send one `AzAPICallBatch` call per runspace. All runspaces share the configuration, so they share tokens and throttle waits:
+
+```POWERSHELL
+$chunkSize = 300
+$chunks = for ($i = 0; $i -lt $servicePrincipalIds.Count; $i += $chunkSize) {
+    , @($servicePrincipalIds[$i..([Math]::Min($i + $chunkSize, $servicePrincipalIds.Count) - 1)])
+}
+$partialResults = $chunks | ForEach-Object -Parallel {
+    Import-Module AzAPICall
+    $graph = ($using:azAPICallConf)['azAPIEndpointUrls'].MicrosoftGraph
+    $requests = foreach ($spId in $_) {
+        @{ id = "appRoleAssignments:$spId"; uri = "$graph/v1.0/servicePrincipals/$spId/appRoleAssignments" }
+    }
+    AzAPICallBatch -requests @($requests) -AzAPICallConfiguration $using:azAPICallConf -unhandledErrorAction ContinueQuiet
+} -ThrottleLimit 10
+
+$results = [ordered]@{}   # keyed by id; the order follows the runspaces, not the input
+foreach ($partial in $partialResults) {
+    foreach ($entry in $partial.GetEnumerator()) { $results[$entry.Key] = $entry.Value }
+}
+```
 
 ## Supported endpoints
 
