@@ -130,19 +130,10 @@ function AzAPICallBatch {
     #item records (created by initAzAPICall); envelopes are tracked by AzAPICall in arrayAPICallTracking
     $batchItemTracking = $AzAPICallConfiguration['arrayAPICallTrackingBatchItems']
     $batchableListenOn = @('Value', 'Content', 'ContentProperties', 'StatusCode')
-    #Microsoft Graph POST actions that only read (safe to resend): the only POSTs that travel in Graph $batch envelopes.
-    #Any other POST, and every PUT, PATCH and DELETE, is sent once with AzAPICall (route 'Single'), never in an envelope.
-    $graphReadOnlyActions = @('getByIds', 'getMemberGroups', 'getMemberObjects', 'checkMemberGroups', 'checkMemberObjects')
-    $graphReadOnlyActionPattern = "^$([regex]::Escape([string]$graphUrl))/(v1\.0|beta)/[^?#]*/(microsoft\.graph\.)?($($graphReadOnlyActions -join '|'))(\?.*)?$"
-    #Azure Resource Manager POST actions that only read (with or without a body): travel in ARM /batch envelopes with -enableARMBatch.
-    #Not listed on purpose: Cost Management query (strict quota of its own; envelopes would not save time).
-    $armReadOnlyActionPaths = @(
-        '(/[^?#]*)?/providers/Microsoft\.PolicyInsights/policyStates/latest/summarize'
-        '/providers/Microsoft\.Management/getEntities'
-        '/providers/Microsoft\.Management/serviceGroups/[^/?#]+/listAncestors'
-        '/providers/Microsoft\.Carbon/carbonEmissionReports'
-    )
-    $armReadOnlyActionPattern = "^$([regex]::Escape([string]$armUrl))($($armReadOnlyActionPaths -join '|'))(\?.*)?$"
+    #POSTs that only read (safe to resend) are listed in azAPICallGetReadOnlyPostKind: Microsoft Graph read-only actions
+    #travel in Graph $batch envelopes; Resource Graph queries and ARM read-only actions (with or without a body) in ARM
+    #/batch envelopes with -enableARMBatch. Any other POST, and every PUT, PATCH and DELETE, is sent once with AzAPICall
+    #(route 'Single'), never in an envelope.
 
     #region validate input (nothing is sent before every request is valid)
     $knownFields = @('id', 'uri', 'method', 'body', 'listenOn', 'consistencyLevel', 'noPaging', 'validateAccess', 'skipOnErrorCode', 'currentTask', 'unhandledErrorAction', 'caller', 'saResourceGroupName')
@@ -176,9 +167,10 @@ function AzAPICallBatch {
         $itemUnhandledErrorAction = if ($fields['unhandledErrorAction']) { [string]$fields['unhandledErrorAction'] } else { $unhandledErrorAction }
         if ($itemUnhandledErrorAction -notin @('Stop', 'Continue', 'ContinueQuiet')) { throw "Error - AzAPICallBatch: request '$id' has an invalid unhandledErrorAction '$itemUnhandledErrorAction'" }
         $itemMethod = if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' }
-        $isResourceGraph = [bool]($armUrl -and [string]$fields['uri'] -like "$armUrl/providers/Microsoft.ResourceGraph/*")
-        $isGraphReadOnlyPost = [bool]($graphUrl -and $itemMethod -eq 'POST' -and $fields['body'] -and [string]$fields['uri'] -match $graphReadOnlyActionPattern)
-        $isArmReadOnlyPost = [bool]($armUrl -and $itemMethod -eq 'POST' -and [string]$fields['uri'] -match $armReadOnlyActionPattern)
+        $readOnlyPostKind = azAPICallGetReadOnlyPostKind -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration
+        $isResourceGraph = $readOnlyPostKind -eq 'ResourceGraph'
+        $isGraphReadOnlyPost = [bool]($itemMethod -eq 'POST' -and $fields['body'] -and $readOnlyPostKind -eq 'GraphAction')
+        $isArmReadOnlyPost = [bool]($itemMethod -eq 'POST' -and $readOnlyPostKind -eq 'ARMAction')
         if ($fields['body'] -and ($isResourceGraph -or $isGraphReadOnlyPost -or $isArmReadOnlyPost)) {
             #a body that can travel in an envelope is embedded as is, so it must be JSON (other bodies go to AzAPICall unchanged)
             try { $null = [string]$fields['body'] | ConvertFrom-Json -AsHashtable -ErrorAction Stop }

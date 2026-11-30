@@ -33,6 +33,7 @@ Some callers do not import the module inside `ForEach-Object -Parallel` runspace
 Therefore:
 
 - `AzAPICall` and `AzAPICallBatch` call internal helpers (`azAPICall*` functions, such as `azAPICallAddResponseToCollection`, `azAPICallGetNextPage`, `azAPICallGetTargetEndpoint`, `azAPICallThrottle`) only if they are listed in [getAzAPICallInternalFunctions](pwsh/module/dev/AzAPICall/functions/getAzAPICallInternalFunctions.ps1).
+- The `POST`s that only read (safe to send again) are listed in one place, [azAPICallGetReadOnlyPostKind](pwsh/module/dev/AzAPICall/functions/azAPICallGetReadOnlyPostKind.ps1). `AzAPICallBatch` uses it to decide which `POST`s travel in envelopes, and the error handler uses it to retry a 503 or 504 for reads only. Add a read-only action there, not in `AzAPICallBatch`.
 - `initAzAPICall` stores their texts in `$AzAPICallConfiguration['AzAPICallInternalFunctions']`. At entry, `AzAPICall` and `AzAPICallBatch` define any missing helper from there, in their own scope.
 - **When adding a helper, add it to that list**, keep it free of module-scope state, and add a test that runs it in a runspace with only the function texts from `getAzAPICallFunctions`.
 - `azAPICallUtcNowTicks` is the only place the throttle logic reads the clock; tests replace it.

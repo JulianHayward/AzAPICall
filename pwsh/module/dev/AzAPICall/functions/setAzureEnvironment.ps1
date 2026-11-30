@@ -89,6 +89,21 @@
     Logging -preventWriteOutput $true -logMessage "  Set endpoint: 'MonitorIngest'; endpoint url: '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest)'"
     $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth = $ingestMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)
     Logging -preventWriteOutput $true -logMessage "  Auth endpoint for 'MonitorIngest': '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth)'"
+    #MonitorMetrics (Azure Monitor metrics batch API, metrics:getBatch) https://learn.microsoft.com/azure/azure-monitor/metrics/migrate-to-batch-api
+    #AzureCloud only: the hosts and token audiences of other clouds are not documented. Where it is not defined, the key
+    #azAPIEndpointUrls.MonitorMetrics is missing (callers can check it and fall back to the per-resource ARM metrics call)
+    $metricsMonitorAuthUrls = @{
+        AzureCloud = 'https://metrics.monitor.azure.com'
+    }
+    if ($metricsMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)) {
+        $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth = $metricsMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)
+        $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics = ".$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth -replace 'https://')"
+        Logging -preventWriteOutput $true -logMessage "  Set endpoint: 'MonitorMetrics'; endpoint url: '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics)'"
+        Logging -preventWriteOutput $true -logMessage "  Auth endpoint for 'MonitorMetrics': '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth)'"
+    }
+    else {
+        Logging -preventWriteOutput $true -logMessage "  Endpoint 'MonitorMetrics' (Azure Monitor metrics batch API) is not defined for environment '$($AzApiCallConfiguration['checkContext'].Environment.Name)'"
+    }
     #TokenExchangeAudience (workload identity federation) https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity#important-considerations-and-restrictions
     $tokenExchangeAudiences = @{
         AzureCloud        = 'api://AzureADTokenExchange'
@@ -115,6 +130,10 @@
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].StorageAuth)) = 'StorageAuth'
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngest)) = 'MonitorIngest'
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth)) = 'MonitorIngestAuth'
+    if ($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetrics) {
+        $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetrics)) = 'MonitorMetrics'
+        $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth)) = 'MonitorMetricsAuth'
+    }
 
     Logging -preventWriteOutput $true -logMessage '  Set environment endPoint url mapping succeeded' -logMessageForegroundColor 'Green'
     return $AzApiCallConfiguration

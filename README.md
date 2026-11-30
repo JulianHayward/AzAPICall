@@ -183,6 +183,7 @@ A request that is the only one of its envelope type in a round (Microsoft Graph 
 | [Log Analytics](https://docs.microsoft.com/en-us/rest/api/loganalytics/)                                                 | `https://api.loganalytics.io/v1`                                                                             | `$azAPICallConf['azAPIEndpointUrls'].LogAnalytics`                                                          |
 | [Storage (blob)](https://learn.microsoft.com/en-us/rest/api/storageservices/)                                            | `https://<storageAccountName>.blob.core.windows.net` / `https://<storageAccountName>.blob.storage.azure.net` | https://_storageAccountName_.blob.core.windows.net /  https://_storageAccountName_.blob.storage.azure.net   |
 | [Monitor (ingest)](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/logs-ingestion-api-overview#rest-api-call) | `https://<dce-endpoint>.ingest.monitor.azure.com` | Suffix: `$azAPICallConf['azAPIEndpointUrls'].MonitorIngest` |
+| [Monitor (metrics batch)](https://learn.microsoft.com/rest/api/monitor/metrics-batch/batch) | `https://<region>.metrics.monitor.azure.com` (AzureCloud only) | Suffix: `$azAPICallConf['azAPIEndpointUrls'].MonitorMetrics` (missing in other clouds) |
 | [Kusto (Azure Data Explorer)](https://learn.microsoft.com/en-us/kusto/api/rest/) | `https://<cluster>.<region>.kusto.windows.net` | Suffix: `$azAPICallConf['azAPIEndpointUrls'].Kusto`; use the full cluster URL for requests. |
 
 **Endpoint capabilities and limitations:**
@@ -191,8 +192,9 @@ A request that is the only one of its envelope type in a round (Microsoft Graph 
 - **Storage:** Use `-listenOn Content` for XML response text or `-listenOn Raw` for the web response. The default `Value` mode does not extract Storage XML entries. XML listings are paged with `NextMarker` (2.1.0 and later): AzAPICall follows the marker until it is empty, and `-listenOn Content` then returns one XML string per page (an array when there is more than one page). Pass `-noPaging` to get the first page only, for example when your own code follows `NextMarker`.
 - **Kusto (Azure Data Explorer):** Requests to `https://<cluster>.<region>.kusto.windows.net/...` are recognized. The module derives the token audience from the cluster URL. When calling `createBearerToken` directly, supply `-targetEndPoint Kusto -TargetCluster 'https://<cluster>.<region>.kusto.windows.net'`. Host matching is currently hardcoded to `.kusto.windows.net`; other cloud suffixes are not supported automatically.
 - **Monitor ingestion:** Use the full ingestion endpoint supplied by Azure, with the configured `.MonitorIngest` suffix for the current cloud. Endpoint configuration does not imply that every service supports the same pagination or response format.
+- **Monitor metrics batch (`metrics:getBatch`, 2.1.0 and later):** `POST https://<region>.metrics.monitor.azure.com/subscriptions/<id>/metrics:getBatch?...` with a body `{"resourceids":[...]}` (up to 50 resources of one subscription, region and resource type). The token audience is `https://metrics.monitor.azure.com`. Use `-listenOn Content`: the answer has a top-level `values` array, which the default `Value` mode does not return. There is no paging. HTTP 529 is retried as throttling. Defined for AzureCloud only, because the hosts of other clouds are not documented; elsewhere `$azAPICallConf['azAPIEndpointUrls'].MonitorMetrics` is missing, so check it before you use the endpoint.
 
-To add an endpoint, review [setAzureEnvironment.ps1](pwsh/module/dev/AzAPICall/functions/setAzureEnvironment.ps1) and the host matching in [AzAPICall.ps1](pwsh/module/dev/AzAPICall/functions/AzAPICall.ps1).
+To add an endpoint, review [setAzureEnvironment.ps1](pwsh/module/dev/AzAPICall/functions/setAzureEnvironment.ps1), the host matching in [azAPICallGetTargetEndpoint.ps1](pwsh/module/dev/AzAPICall/functions/azAPICallGetTargetEndpoint.ps1) and, for an audience that is not the endpoint URL, [createBearerToken.ps1](pwsh/module/dev/AzAPICall/functions/createBearerToken.ps1).
 
 ## General Parameters
 
@@ -294,6 +296,10 @@ $azAPICallConf['throttleSettings'].maxThrottleWaitSeconds = 3600
 | `maxTokenRefresh` | `2` | Consecutive token refreshes per call after authentication errors. |
 
 `AuthorizationFailed` responses are retried up to 5 times per call; each call has its own count.
+
+HTTP 529 (Azure Monitor metrics batch API) is handled as throttling: without `Retry-After`, AzAPICall waits 2, 4, 8, 16, 32 and then 60 seconds.
+
+Server errors: 500 and 502 are retried for every method (up to 15 tries), and so are errors without a body or with a body that is not JSON (up to 6 tries). A 503 or 504 whose error code no rule knows is retried only for reads (`GET`, `HEAD`, and the `POST`s that only read: Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch), and `metrics:getBatch`), because a write sent again could run twice.
 
 ### AzAPICall Tracking
 

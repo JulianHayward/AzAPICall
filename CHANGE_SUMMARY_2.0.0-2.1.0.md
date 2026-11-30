@@ -35,13 +35,21 @@ Measured live (read-only requests, results identical to one `AzAPICall` per requ
 
 Batching saves HTTP round trips, not quota: every request inside an envelope counts against the service's limits. When running `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly.
 
+## New: Azure Monitor metrics batch API
+
+- **Endpoint `MonitorMetrics`:** `POST https://<region>.metrics.monitor.azure.com/subscriptions/<id>/metrics:getBatch` reads metrics for up to 50 resources per call (one subscription, region and resource type). The token audience is `https://metrics.monitor.azure.com`. See README, "Supported endpoints".
+- Use `-listenOn Content`: the answer's top-level array is `values`, which the default `Value` mode does not return. There is no paging.
+- HTTP 529 (the API is overloaded) is retried as throttling, with exponential waits (2, 4, 8, 16, 32, then 60 seconds) unless the answer carries `Retry-After`.
+- **AzureCloud only:** the hosts and token audiences of other clouds are not documented. Elsewhere `$azAPICallConf['azAPIEndpointUrls'].MonitorMetrics` is missing; callers can check it and fall back to the per-resource ARM metrics call.
+
 ## Fixes
 
+- **503 and 504 with an unknown error code are retried for reads:** a 503 or 504 whose JSON error body had a code that no rule knows was an unhandled error. It is now retried like a 500, but only for reads: `GET`, `HEAD`, and the `POST`s that only read (Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions, `metrics:getBatch`). A write could run twice if sent again (for example a Logs Ingestion `POST`), so it is not retried. Errors without a body, or with a body that is not JSON, are retried as before (any method).
 - **Storage `NextMarker` pagination (backlog finding 5):** Storage XML listings stopped after the first page.
   - `AzAPICall` now sets the `marker` query parameter (URL-encoded once, replacing an existing one, other parameters kept).
   - It continues until `NextMarker` is empty, also across pages without entries.
   - A marker that repeats the current one ends the call per `unhandledErrorAction` instead of looping.
-  - **Changed return shape:** for a listing with more than one page, `-listenOn Content` (and `Raw`) now returns one element per page, an array, where 2.0.0 returned the first page only. Code that follows `NextMarker` itself should remove that loop, or pass `-noPaging`.
+  - **Changed return shape:** for a listing with more than one page, `-listenOn Content` (and `Raw`) now returns one element per page, an array, where 2.0.0 returned the first page only. Code that follows `NextMarker` itself should remove that loop, or pass `-noPaging`. Code that casts the result to one `[xml]` document (for example a container list with more than 5,000 containers) must handle one document per page.
 - **Throttle scope of Policy compliance summaries:** `POST .../policyStates/latest/summarize` is counted by ARM against the subscription's reads (measured live), not its writes. A throttled summary now makes the subscription's reads wait (`ARM:<subscription>:R`, or `ARM:tenant:R` at Management Group scope), as ARM does; before, it made the writes wait.
 - **Token log lines no longer end up in results:** with `initAzAPICall -WriteMethod Output`, the log lines of `createBearerToken` ("+Processing new bearer token request ...") were written to the output stream and became part of the value `AzAPICall` returned when a token was requested during the call. They are now written as warnings, like `AzAPICall`'s other log lines.
 - **Errors of `Getting Resource Properties*` tasks get the normal handling:** a rule for this task name (used by AzGovViz) returned `ResourceOrResourcegroupNotFound` for `ResourceGroupNotFound` and `ResourceNotFound`, but also kept every other error away from the rules after it. A 429 was not waited for, `AuthorizationFailed` and `InsufficientPermissions` were not retried, and an error without a body was not retried: the request ended as an unhandled error (with `Stop`, it threw). These errors are now handled as for any other task. 5xx errors and expired tokens were not affected (their rules come first).

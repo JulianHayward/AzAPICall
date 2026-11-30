@@ -5,6 +5,7 @@ function getAzAPICallInternalFunctions {
         'azAPICallUnroll'
         'azAPICallAddResponseToCollection'
         'azAPICallGetNextPage'
+        'azAPICallGetReadOnlyPostKind'
         'azAPICallGetRetryAfterSeconds'
         'azAPICallGetTargetEndpoint'
         'azAPICallGetThrottleScope'

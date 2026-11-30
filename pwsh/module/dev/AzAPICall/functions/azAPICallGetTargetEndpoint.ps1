@@ -1,5 +1,5 @@
 function azAPICallGetTargetEndpoint {
-    #target endpoint of a uri (Storage, MonitorIngest, Kusto, ARM or a regional ARM endpoint, MicrosoftGraph, ...);
+    #target endpoint of a uri (Storage, MonitorIngest, MonitorMetrics, Kusto, ARM or a regional ARM endpoint, MicrosoftGraph, ...);
     #throws for a host that is not a known endpoint. Used by AzAPICall per attempt and by AzAPICallBatch to validate requests.
     param (
         [Parameter(Mandatory)]
@@ -17,6 +17,10 @@ function azAPICallGetTargetEndpoint {
     }
     if ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest))") {
         return 'MonitorIngest'
+    }
+    #defined for some clouds only (setAzureEnvironment); without the key, the host is unknown
+    if ($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics -and $uriSplitted[2] -like "*$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics)") {
+        return 'MonitorMetrics'
     }
     if ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].Kusto))") {
         return 'Kusto'
