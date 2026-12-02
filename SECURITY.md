@@ -32,5 +32,5 @@ If the issue is confirmed, we will release a patch as soon as possible likely wi
 ## How fixes are published
 
 - A confirmed vulnerability gets a GitHub Security Advisory in this repository (tab **Security** > **Advisories**), published together with the fixed version - with a CVE when warranted and credit to the reporter (unless you prefer not to be named).
-- The fixed version is published on the [PowerShell Gallery](https://www.powershellgallery.com/packages/AzAPICall). Its entry in the release notes (`CHANGE_SUMMARY_<from>-<to>.md` in this repository) starts with **Security** and links the advisory.
-- The PowerShell Gallery has no vulnerability alerts, and Dependabot does not cover PowerShell modules. Keep AzAPICall current with `Update-Module AzAPICall`; tools that pin a version (`Install-Module -RequiredVersion`) need to move their pin to the fixed version.
+- The fixed version is published on the [PowerShell Gallery](https://www.powershellgallery.com/packages/AzAPICall). Its entry in the release notes (`CHANGE_SUMMARY_<from>-<to>.md` in this repository) starts with **Security** and links the advisory once it is published.
+- The PowerShell Gallery has no vulnerability alerts, and Dependabot does not cover PowerShell modules. Keep AzAPICall current with `Update-Module AzAPICall` (add `-AllowPrerelease` while a fix is only in a prerelease such as `2.1.0-preview1`); tools that pin a version (`Install-Module -RequiredVersion`) need to move their pin to the fixed version.

@@ -81,6 +81,21 @@ function Get-ZipTextContent {
     return $result
 }
 
+function Get-ChangedFile {
+    #git status goes by the file size before it looks at the content: a rebuilt file that differs from the checkout only in
+    #its line endings is listed as modified. It is not a difference when its content, converted as Git stores it, equals
+    #the index; git add then only refreshes the cached file size (nothing is staged)
+    param([string[]]$Path)
+    foreach ($line in @(git status --porcelain -- @Path)) {
+        $file = $line.Substring(3)
+        if ($line.StartsWith(' M') -and (git hash-object -- $file) -eq (git rev-parse ":$file")) {
+            git add -- $file 2>$null
+            continue
+        }
+        $line
+    }
+}
+
 if ($BaseRef) {
     #a reference that does not resolve must not read as 'changed' and then as 'new package'
     $null = git rev-parse --verify --quiet "$BaseRef^{commit}"
@@ -117,7 +132,7 @@ if ($BaseRef) {
     exit 0
 }
 
-$dirty = git status --porcelain -- pwsh/module/dev pwsh/module/build
+$dirty = @(Get-ChangedFile -Path pwsh/module/dev, pwsh/module/build)
 if ($dirty) {
     Write-CheckError -Message "pwsh/module/dev or pwsh/module/build has uncommitted changes; run this check on a clean working tree:`n$($dirty -join "`n")"
     exit 1
@@ -141,11 +156,15 @@ try {
                 $built = $true
                 break
             }
-            #a failed build has already deleted or half written the package: restore it before the next try (or the report)
+            #a failed build has already deleted or half written the package: restore it before the next try (or the report),
+            #after a pause, so whatever held the file has let go of it
+            Start-Sleep -Seconds 2
             git checkout --quiet -- "pwsh/module/build/$($package.Name)" $versionHelper
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "$($package.Name): restoring pwsh/module/build/$($package.Name) after the failed build failed; check git status"
+            }
             if ($attempt -eq 1) {
                 Write-Host "$($package.Name): buildModule.ps1 failed, trying once more"
-                Start-Sleep -Seconds 2
             }
         }
         if (-not $built) {
@@ -153,7 +172,7 @@ try {
             Write-CheckError -Message "$($package.Name): buildModule.ps1 $($package.BuildSwitches -join ' ') failed twice"
             continue
         }
-        $changed = @(git status --porcelain -- "pwsh/module/build/$($package.Name)")
+        $changed = @(Get-ChangedFile -Path "pwsh/module/build/$($package.Name)")
         foreach ($line in $changed) {
             $file = $line.Substring(3)
             Write-CheckError -File $file -Message "$($package.Name): the committed build output differs from a rebuild of pwsh/module/dev - run ./pwsh/module/buildModule.ps1 $($package.BuildSwitches -join ' ') and commit the result"

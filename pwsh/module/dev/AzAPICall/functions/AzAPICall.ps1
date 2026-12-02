@@ -779,9 +779,12 @@ function AzAPICall {
                     $maxtryUnexpectedError = 6
                     if ($tryCounterUnexpectedError -lt ($maxtryUnexpectedError + 1)) {
                         $sleepSecUnexpectedError = @(1, 1, 2, 4, 8, 16, 32, 64, 128)[$tryCounterUnexpectedError]
-                        #a wait the server asks for (Retry-After) is honoured, capped like any other single wait
+                        #a wait the server asks for (Retry-After) is honoured; like any other single wait, capped at maxWaitSeconds
                         if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSecUnexpectedError) {
-                            $sleepSecUnexpectedError = [Math]::Min([double]$retryAfterSeconds, [double]$throttleSettings.maxWaitSeconds)
+                            $sleepSecUnexpectedError = [double]$retryAfterSeconds
+                        }
+                        if ($throttleSettings.maxWaitSeconds -gt 0) {
+                            $sleepSecUnexpectedError = [Math]::Min([double]$sleepSecUnexpectedError, [double]$throttleSettings.maxWaitSeconds)
                         }
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) 'unexpectedError' occurred (trying $maxtryUnexpectedError times); sleep $sleepSecUnexpectedError seconds"
                         Logging -preventWriteOutput $true -logMessage $catchResult

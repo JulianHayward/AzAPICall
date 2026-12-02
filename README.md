@@ -351,7 +351,7 @@ The wait is shared with other requests on the same quota, including requests fro
 | Microsoft Graph | per first path segment, for example `users` or `groups` |
 | Other endpoints | per host |
 
-Retries are bounded per `AzAPICall` call. When a budget is exhausted, the call ends as described in [Partial results on errors](#partial-results-on-errors). Change the settings on the configuration returned by `initAzAPICall`:
+Retries are bounded per request: the throttle budget starts again after every successful response, so each page of a list has the full budget. When a budget is exhausted, the call ends as described in [Partial results on errors](#partial-results-on-errors). Change the settings on the configuration returned by `initAzAPICall`:
 
 ```POWERSHELL
 $azAPICallConf['throttleSettings'].maxThrottleWaitSeconds = 3600
@@ -369,9 +369,9 @@ $azAPICallConf['throttleSettings'].maxThrottleWaitSeconds = 3600
 
 `AuthorizationFailed` responses are retried up to 5 times per call; each call has its own count.
 
-HTTP 529 (Azure Monitor metrics batch API) is handled as throttling: without `Retry-After`, AzAPICall waits 2, 4, 8, 16, 32 and then 60 seconds. A 429 or 529 is always handled as throttling, whatever its body says: also when the body is not JSON (for example a gateway's HTML page) or carries a code that otherwise means a transient server error (Microsoft Graph answers some 429s with `UnknownError`).
+HTTP 529 (Azure Monitor metrics batch API) is handled as throttling: without `Retry-After`, AzAPICall waits 2, 4, 8, 16, 32 and then 60 seconds. A 429 or 529 is handled as throttling whatever its body says (only an authorization or token error code in the body, such as `AuthorizationFailed`, takes its own rule): also when the body is not JSON (for example a gateway's HTML page) or carries a code that otherwise means a transient server error (Microsoft Graph answers some 429s with `UnknownError`).
 
-Server errors are retried for every method: 500 and 502 up to 15 times (16 requests), errors without a body up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). When a server error carries `Retry-After`, AzAPICall waits at least that long (up to `maxWaitSeconds`). A 503 or 504 with a JSON error body that no other rule handles is retried only for reads, because a write sent again could run twice. Reads are `GET`, `HEAD`, the `POST`s that only read (Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch), and `metrics:getBatch`), and the envelopes of `AzAPICallBatch`, which carry reads only.
+Server errors are retried for every method: 500 and 502 up to 15 times (16 requests), errors without a body up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). When a server error retried this way carries `Retry-After`, AzAPICall waits at least that long (up to `maxWaitSeconds`); a few error codes with a rule of their own keep that rule's wait. A 503 or 504 with a JSON error body that no other rule handles is retried only for reads, because a write sent again could run twice. Reads are `GET`, `HEAD`, the `POST`s that only read (Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch), and `metrics:getBatch`), and the envelopes of `AzAPICallBatch`, which carry reads only.
 
 ### AzAPICall Tracking
 

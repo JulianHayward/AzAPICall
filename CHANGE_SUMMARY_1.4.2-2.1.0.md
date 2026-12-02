@@ -34,7 +34,7 @@ It is a major version because the error handler (RuleSet) contract changed and s
   - Cost Management query.
   - Microsoft Graph: per first path segment.
   - Other endpoints: per host.
-- **5xx responses** with `Retry-After` wait at least that long (up to `maxWaitSeconds`, 300 seconds by default), also without a body or with a body that is not JSON.
+- **5xx responses** that are retried as transient errors wait at least as long as `Retry-After` asks (up to `maxWaitSeconds`, 300 seconds by default), also without a body or with a body that is not JSON. A few error codes with a rule of their own keep that rule's wait.
 - **HTTP 529** (overloaded) is handled as throttling for every endpoint, with exponential waits (2, 4, 8, 16, 32, then 60 seconds) unless the answer carries `Retry-After`.
 - **Throttle budget per request:** `maxThrottleRetries` (consecutive retries; unlimited by default, as before) and `maxThrottleWaitSeconds` (total wait until the request succeeds; default 1800). Both start again after every successful response, so each page of a long list has the full budget. In 1.4.2 a permanently throttled request retried forever.
 - **New settings** in `$azAPICallConf['throttleSettings']`, created by `initAzAPICall`: `honourRetryAfter`, `shareCooldown`, `maxWaitSeconds`, `jitterMilliseconds`, `maxThrottleRetries`, `maxThrottleWaitSeconds`, `maxTokenRefresh`. See README, "Throttling and retries".
@@ -108,7 +108,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - the envelopes of `AzAPICallBatch`
 
   A write is not retried, because it could run twice if sent again (for example a Logs Ingestion `POST`). Errors without a body, or with a body that is not JSON, are retried as before, for any method.
-- **429 and 529 are always throttling, whatever the body says.** The cases below are now handled by the throttle rule, in `AzAPICall` and for batch items: `Retry-After` is honoured, the wait is shared on the quota, and the throttle budget applies.
+- **429 and 529 are throttling, whatever the body says** (only an authorization or token error code in the body, such as `AuthorizationFailed`, takes its own rule). The cases below are now handled by the throttle rule, in `AzAPICall` and for batch items: `Retry-After` is honoured, the wait is shared on the quota, and the throttle budget applies.
   - **A body that is not JSON** (for example a gateway's HTML page) took the unexpected-error path, with short waits, `Retry-After` ignored, and the call ending after 7 requests.
   - **A body code that means a transient server error** (for example Microsoft Graph answering 429 with `UnknownError`; also `ServiceUnavailable`, `InternalServerError` and the like) was retried as a 5xx error. The wait was not shared with other requests on the same quota, and the throttle budget did not apply.
   - **A Policy compliance summary** (`POST .../policyStates/latest/summarize`) answered 429 or 529 without an error code returned `ResponseTooLarge` at once, the value that means "skip this scope", for a request that was only throttled.
