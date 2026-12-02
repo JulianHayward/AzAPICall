@@ -4,7 +4,8 @@ Contributions to code, documentation, examples, and regression tests are welcome
 
 ## Development setup
 
-- Use a currently supported PowerShell 7 release and Git.
+- Use a currently supported PowerShell 7 release and Git. The [dev container](.devcontainer/devcontainer.json) (also the GitHub Codespace of this repository) has PowerShell 7.6, `Az.Accounts`, `PSScriptAnalyzer` and Git. It deliberately does not install AzAPICall from the PowerShell Gallery: import the development manifest instead.
+- On a machine with AzAPICall installed from the PowerShell Gallery, `Import-Module AzAPICall` (by name) loads that version, not the code of this repository. Import by path, as shown below.
 - Start from a clean checkout or review your existing changes before building: the build overwrites generated files and one development helper.
 - Run the commands below from the **repository root**. The build uses paths relative to the working directory, not its own script directory.
 - Live API testing requires `Az.Accounts`, an authenticated Azure context, appropriate permissions, and network access. Offline mocks and local packaging do not require an Azure login.
@@ -168,8 +169,9 @@ These workflows run on every push and pull request to `main`. The first two can 
 | zizmor | Security of the workflows themselves (permissions, pinned actions, script injection). | |
 | DevSkim | Insecure code patterns; findings go to the Security tab and do not fail the run. | |
 | Scorecard | Supply-chain practices of the repository (push to `main` only); the result is published. | |
+| Dev container | Builds the [dev container](.devcontainer/devcontainer.json) and checks it inside: PowerShell version, modules, Git, no AzAPICall from the PowerShell Gallery, the development manifest imports, the extensions match [.vscode/extensions.json](.vscode/extensions.json). Runs when these files change and monthly. | `pwsh -NoProfile -File pwsh/module/testDevContainer.ps1` (inside the container) |
 
-Actions are pinned to a commit SHA with the version as a comment; Dependabot proposes updates weekly, for releases at least 14 days old. Jobs run only in `JulianHayward/AzAPICall`, not in copies of the repository.
+Actions are pinned to a commit SHA with the version as a comment; Dependabot proposes updates of the actions and of the dev container features weekly, for releases at least 14 days old. Jobs run only in `JulianHayward/AzAPICall`, not in copies of the repository.
 
 ## Submitting a contribution
 

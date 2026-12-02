@@ -1,11 +1,28 @@
 {
 	"name": "AzAPICall",
-	"dockerFile": "Dockerfile",
-	"settings": {
-		"terminal.integrated.defaultProfile.linux": "pwsh"
+	//the mcr.microsoft.com/powershell images end with PowerShell 7.5; PowerShell comes from the devcontainers feature instead
+	//a tag that moves with the image releases: '3-ubuntu24.04'
+	"image": "mcr.microsoft.com/devcontainers/base:3-ubuntu24.04",
+	"features": {
+		"ghcr.io/devcontainers/features/powershell:2": {
+			"version": "7.6",
+			//no AzAPICall from the PowerShell Gallery: 'Import-Module AzAPICall' would load the published version instead of
+			//the code of this repository (import ./pwsh/module/dev/AzAPICall/AzAPICall.psd1, see CONTRIBUTING.md)
+			//checked by pwsh/module/testDevContainer.ps1 (workflow 'Dev container')
+			"modules": "Az.Accounts,PSScriptAnalyzer"
+		}
 	},
-	"extensions": [
-		"ms-vscode.powershell"
-	],
+	"customizations": {
+		"vscode": {
+			"settings": {
+				"terminal.integrated.defaultProfile.linux": "pwsh"
+			},
+			"extensions": [
+				"ms-vscode.powershell",
+				"github.vscode-github-actions",
+				"yzhang.markdown-all-in-one"
+			]
+		}
+	},
 	"forwardPorts": []
 }
