@@ -1,0 +1,17 @@
+# Keeps the GitHub Actions of the workflows (.github/workflows) current: pinned SHAs are updated together with their
+# version comment. A release is only proposed when it is at least 14 days old (cooldown).
+
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 14
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "ci"

@@ -1,0 +1,41 @@
+# Verifies that the generated packages in pwsh/module/build (what is published to the PowerShell Gallery) are the build output
+# of pwsh/module/dev, for AzAPICall and AzAPICallBeta, and that the ZIPs contain them (pwsh/module/testBuildConsistency.ps1).
+# A pull request that changes a package's code must raise its version.
+# Runs on Windows: the build concatenates the function files in the order Windows lists them, as on the maintainer's machine.
+
+name: Build consistency
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-consistency:
+    if: github.repository == 'JulianHayward/AzAPICall'
+    name: Build output matches pwsh/module/dev
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rebuild from pwsh/module/dev and compare
+        shell: pwsh
+        run: ./pwsh/module/testBuildConsistency.ps1
+
+      # without a higher version, Install-Module and Update-Module do not offer the change to users
+      - name: Version raised when a package's code changes
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --quiet --no-tags --depth=1 origin "refs/heads/$($env:BASE_REF)"
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::git fetch of '$($env:BASE_REF)' failed"; exit 1 }
+          ./pwsh/module/testBuildConsistency.ps1 -BaseRef FETCH_HEAD

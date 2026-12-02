@@ -157,12 +157,26 @@ After an intended rebuild:
 4. Review the Git diff for unintended source, metadata, or generated changes. Use `git diff --check` to detect whitespace problems.
 5. Record what was tested, the PowerShell version, and whether tests were offline or live. Do not describe a successful build as a passing test suite.
 
+### Checks on pull requests
+
+These workflows run on every push and pull request to `main`. The first two can also be run locally from the repository root:
+
+| Workflow | What it checks | Local command |
+| --- | --- | --- |
+| Build consistency | The committed packages in `pwsh/module/build` and their ZIPs are what `buildModule.ps1 -test` (and `-test -beta`) makes from `pwsh/module/dev`. On pull requests: a package whose built code changes needs a higher version (`ModuleVersion`, or the same version with a later `Prerelease` label or none). Runs on Windows. | `./pwsh/module/testBuildConsistency.ps1` (clean working tree), `./pwsh/module/testBuildConsistency.ps1 -BaseRef origin/main` |
+| PSScriptAnalyzer | `pwsh/` with the [settings](.github/linters/.powershell-psscriptanalyzer.psd1), without the build output. The accepted findings are listed per rule and file in the script; any other finding fails. Lower a count when a change removes findings. | `./pwsh/module/testScriptAnalyzer.ps1` |
+| zizmor | Security of the workflows themselves (permissions, pinned actions, script injection). | |
+| DevSkim | Insecure code patterns; findings go to the Security tab and do not fail the run. | |
+| Scorecard | Supply-chain practices of the repository (push to `main` only); the result is published. | |
+
+Actions are pinned to a commit SHA with the version as a comment; Dependabot proposes updates weekly, for releases at least 14 days old. Jobs run only in `JulianHayward/AzAPICall`, not in copies of the repository.
+
 ## Submitting a contribution
 
 - Keep changes focused and describe the problem, expected behavior, and compatibility impact.
 - Include a reproducible example or regression check where practical. Remove credentials and sensitive tenant/resource information from examples and logs.
 - Update documentation when parameters, endpoint support, output shapes, or failure behavior change.
 - Generated distribution files are maintained in this repository. For contributions that include a rebuild, include the corresponding source and intended generated-file changes together; coordinate ZIP/release-artifact inclusion with the maintainer.
-- Documentation-only or explicitly source-only contributions need not rebuild. State clearly if built distributions remain unchanged.
+- Documentation-only contributions need not rebuild. A source-only contribution fails the build consistency check until the packages are rebuilt; say so in the pull request, and the maintainer rebuilds (and raises the version) before merging.
 - Avoid unrelated stable/beta version changes or artifacts produced accidentally while testing.
 - In the pull request, list the files or behavior changed, validation performed, known limitations, and whether the stable or beta package was rebuilt.
