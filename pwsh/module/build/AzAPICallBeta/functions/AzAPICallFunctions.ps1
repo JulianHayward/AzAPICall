@@ -234,12 +234,16 @@ function AzAPICall {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
             throw "Error - check uri: '$uri'"
         }
+        #the default port written out (https://management.azure.com:443/...) is the same uri: removed from the host part, so the
+        #error rules, the paging and the read-only checks, which compare uris as text, see it as written without the port
+        $uri = $uri -replace '^(https://[^/?#:@]+):443(?=[/?#]|$)', '$1'
 
         $targetEndpoint = azAPICallGetTargetEndpoint -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration
 
         if ($targetEndpoint -eq 'Kusto') {
             #scheme and host only (a query or fragment right after the host is not part of the cluster, the token audience)
-            $targetCluster = "$($parsedUri.Scheme)://$($parsedUri.Host)"
+            #(taken from the uri as written: the token store is case sensitive, [uri].Host would be lower case)
+            $targetCluster = [regex]::Match($uri, '^https://[^/?#]+').Value
             if (-not $AzAPICallConfiguration['htBearerAccessToken'].($targetCluster)) {
                 $null = createBearerToken -targetEndPoint $targetEndpoint -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
             }
@@ -334,6 +338,13 @@ function AzAPICall {
         }
         catch {
             $rawException = $_
+            #the exception keeps the request it was thrown for, including the bearer token: remove the token at once (the exception
+            #stays in $Error and is kept in the API call tracking, which callers export, for example with ConvertTo-Json)
+            foreach ($requestMessage in @($rawException.TargetObject, $rawException.Exception.Response.RequestMessage)) {
+                if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
+                    $null = $requestMessage.Headers.Remove('Authorization')
+                }
+            }
             if ($rawException.tostring() -eq 'No such host is known.' -or $rawException.tostring() -eq 'Connection timed out') {
                 $tryCounterConnectionRelatedError++
                 $connectionRelatedError = $true
@@ -425,14 +436,9 @@ function AzAPICall {
         $endAPICall = Get-Date
         $durationAPICall = New-TimeSpan -Start $startAPICall -End $endAPICall
 
-        #the exception keeps the request it was thrown for, including the bearer token: remove the token before the exception
-        #is kept in the API call tracking (callers export the tracking, for example with ConvertTo-Json)
-        if ($rawException) {
-            foreach ($requestMessage in @($rawException.TargetObject, $rawException.Exception.Response.RequestMessage)) {
-                if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
-                    $null = $requestMessage.Headers.Remove('Authorization')
-                }
-            }
+        #a successful response keeps its request too (returned as is with -listenOn Raw): remove the token there as well
+        if ($azAPIRequest.BaseResponse.RequestMessage -is [System.Net.Http.HttpRequestMessage]) {
+            $null = $azAPIRequest.BaseResponse.RequestMessage.Headers.Remove('Authorization')
         }
 
         if (-not $notTryCounter) {
@@ -596,6 +602,8 @@ function AzAPICall {
                             }
                             if ($AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
                                 setCallInfo -outcome 'Returned'
+                                #AzAPICallBatch: the output is the collection of pages, not a value of the error rule
+                                if ($null -ne $internalCallInfo) { $internalCallInfo.ReturnedCollection = $true }
                                 return $apiCallResultsCollection
                             }
                         }
@@ -1060,6 +1068,9 @@ function AzAPICallBatch {
         if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$id'" }
         $parsedUri = $null
         if ([string]$fields['uri'] -notlike 'https://*' -or -not [uri]::TryCreate([string]$fields['uri'], [System.UriKind]::Absolute, [ref]$parsedUri)) { throw "Error - AzAPICallBatch: request '$id' needs a valid absolute https uri (got: '$($fields['uri'])')" }
+        #the default port written out is the same uri: removed from the host part, as AzAPICall does (envelope routing,
+        #read-only checks and error rules compare uris as text); $fields is a copy, the caller's request is unchanged
+        $fields['uri'] = ([string]$fields['uri']) -replace '^(https://[^/?#:@]+):443(?=[/?#]|$)', '$1'
         #a host AzAPICall does not know would make AzAPICall throw later, after other requests (also writes) ran
         try { $null = azAPICallGetTargetEndpoint -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration }
         catch { throw "Error - AzAPICallBatch: request '$id' - $($_.Exception.Message)" }
@@ -1079,7 +1090,10 @@ function AzAPICallBatch {
             $bodyText = ([string]$fields['body']).Trim()
             if ($bodyText) {
                 try {
-                    $jsonDocument = [System.Text.Json.JsonDocument]::Parse($bodyText)
+                    #the nesting depth ConvertFrom-Json accepts (the default of JsonDocument is 64)
+                    $jsonDocumentOptions = [System.Text.Json.JsonDocumentOptions]::new()
+                    $jsonDocumentOptions.MaxDepth = 1024
+                    $jsonDocument = [System.Text.Json.JsonDocument]::Parse($bodyText, $jsonDocumentOptions)
                     $jsonDocument.Dispose()
                     $bodyIsJson = $true
                 }
@@ -1330,8 +1344,9 @@ function AzAPICallBatch {
         $pages = $null
         if (-not (invokeAzAPICallForItem -workItem $workItem -singleCall $singleCall -callInfo $callInfo -output ([ref]$pages))) { return }
         setFromCallInfo -workItem $workItem -callInfo $callInfo
-        if ($callInfo.Outcome -eq 'Returned') {
-            #a value returned by the error handler replaces the result, as in a single call (all its elements, not only the first)
+        if ($callInfo.Outcome -eq 'Returned' -and -not $callInfo.ReturnedCollection) {
+            #a value returned by the error handler replaces the result, as in a single call (all its elements, not only the first);
+            #returnCollection hands back the pages collected so far, which are added below like any other pages
             $results[$workItem.Id].Result = $pages
             setFinal -workItem $workItem -outcome 'Returned'
             return
@@ -3940,8 +3955,10 @@ function setAzureEnvironment {
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].Login -split '/')[2]) = 'Login'
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].Storage)) = 'Storage'
     $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].StorageAuth)) = 'StorageAuth'
-    $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngest)) = 'MonitorIngest'
-    $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth)) = 'MonitorIngestAuth'
+    if ($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngest) {
+        $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngest)) = 'MonitorIngest'
+        $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth)) = 'MonitorIngestAuth'
+    }
     if ($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetrics) {
         $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetrics)) = 'MonitorMetrics'
         $AzAPICallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].MonitorMetricsAuth)) = 'MonitorMetricsAuth'
