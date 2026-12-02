@@ -49,7 +49,6 @@ function AzAPICall {
     .NOTES
     General notes
     #>
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'retryAfterSeconds', Justification = 'Read by AzAPICallErrorHandler, which runs in a child scope')]
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
@@ -180,7 +179,7 @@ function AzAPICall {
         AuthorizationFailed = 0     #AuthorizationFailed retries; limit $retryAuthorizationFailed; kept across pages
         TokenRefresh        = 0     #consecutive token refreshes; reset on success
         Throttle            = 0     #consecutive throttled retries; reset on success
-        ThrottleWaitSeconds = 0.0   #cumulative throttle wait in this invocation
+        ThrottleWaitSeconds = 0.0   #throttle wait since the last success; reset on success (so each page of a list has the full budget)
     }
     $apiCallResultsCollection = [System.Collections.ArrayList]@()
     $initialUri = $uri
@@ -535,7 +534,7 @@ function AzAPICall {
                                         $retryWaitSeconds = $throttleSettings.maxWaitSeconds
                                     }
                                     if ($AzAPICallErrorHandlerResponse.throttled) {
-                                        #throttle budget: consecutive throttled retries (0 = unlimited) and cumulative throttle wait per call
+                                        #throttle budget: consecutive throttled retries (0 = unlimited) and cumulative throttle wait since the last success (0 = unlimited)
                                         $retryState.Throttle++
                                         $retryState.ThrottleWaitSeconds += $retryWaitSeconds
                                         $throttleBudgetExhausted = $null
@@ -591,6 +590,7 @@ function AzAPICall {
                     #a successful response resets the consecutive budgets (the AuthorizationFailed budget is kept per invocation)
                     $retryState.TokenRefresh = 0
                     $retryState.Throttle = 0
+                    $retryState.ThrottleWaitSeconds = 0.0
 
                     if ($targetEndPoint -eq 'Storage') {
                         try {
@@ -779,6 +779,10 @@ function AzAPICall {
                     $maxtryUnexpectedError = 6
                     if ($tryCounterUnexpectedError -lt ($maxtryUnexpectedError + 1)) {
                         $sleepSecUnexpectedError = @(1, 1, 2, 4, 8, 16, 32, 64, 128)[$tryCounterUnexpectedError]
+                        #a wait the server asks for (Retry-After) is honoured, capped like any other single wait
+                        if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSecUnexpectedError) {
+                            $sleepSecUnexpectedError = [Math]::Min([double]$retryAfterSeconds, [double]$throttleSettings.maxWaitSeconds)
+                        }
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) 'unexpectedError' occurred (trying $maxtryUnexpectedError times); sleep $sleepSecUnexpectedError seconds"
                         Logging -preventWriteOutput $true -logMessage $catchResult
                         Start-Sleep -Seconds $sleepSecUnexpectedError

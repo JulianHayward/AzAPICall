@@ -1,7 +1,7 @@
 # Verifies that the generated packages in pwsh/module/build (what is published to the PowerShell Gallery) are the build output
 # of pwsh/module/dev, for AzAPICall and AzAPICallBeta, and that the ZIPs contain them (pwsh/module/testBuildConsistency.ps1).
 # A pull request that changes a package's code must raise its version.
-# Runs on Windows: the build concatenates the function files in the order Windows lists them, as on the maintainer's machine.
+# Runs on Windows, where the packages are built and published (.gitattributes keeps the comparison independent of line endings).
 
 name: Build consistency
 

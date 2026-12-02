@@ -82,9 +82,19 @@ function Get-ZipTextContent {
 }
 
 if ($BaseRef) {
+    #a reference that does not resolve must not read as 'changed' and then as 'new package'
+    $null = git rev-parse --verify --quiet "$BaseRef^{commit}"
+    if ($LASTEXITCODE -ne 0) {
+        Write-CheckError -Message "the base reference '$BaseRef' does not resolve to a commit"
+        exit 1
+    }
     foreach ($package in $packages) {
         $buildPaths = @("pwsh/module/build/$($package.Name)/functions", "pwsh/module/build/$($package.Name)/$($package.Name).psm1")
         git diff --quiet $BaseRef -- @buildPaths
+        if ($LASTEXITCODE -gt 1) {
+            Write-CheckError -Message "$($package.Name): git diff against '$BaseRef' failed (exit code $LASTEXITCODE)"
+            continue
+        }
         if ($LASTEXITCODE -eq 0) {
             Write-Host "$($package.Name): built code unchanged against $BaseRef - no version check"
             continue
@@ -124,10 +134,23 @@ foreach ($package in $packages) {
 
 try {
     foreach ($package in $packages) {
-        $output = & pwsh -NoProfile -File ./pwsh/module/buildModule.ps1 @($package.BuildSwitches) *>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {
+        $built = $false
+        foreach ($attempt in 1..2) {
+            $output = & pwsh -NoProfile -File ./pwsh/module/buildModule.ps1 @($package.BuildSwitches) *>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) {
+                $built = $true
+                break
+            }
+            #a failed build has already deleted or half written the package: restore it before the next try (or the report)
+            git checkout --quiet -- "pwsh/module/build/$($package.Name)" $versionHelper
+            if ($attempt -eq 1) {
+                Write-Host "$($package.Name): buildModule.ps1 failed, trying once more"
+                Start-Sleep -Seconds 2
+            }
+        }
+        if (-not $built) {
             Write-Host $output
-            Write-CheckError -Message "$($package.Name): buildModule.ps1 $($package.BuildSwitches -join ' ') failed"
+            Write-CheckError -Message "$($package.Name): buildModule.ps1 $($package.BuildSwitches -join ' ') failed twice"
             continue
         }
         $changed = @(git status --porcelain -- "pwsh/module/build/$($package.Name)")
@@ -155,7 +178,7 @@ try {
         foreach ($key in @(@($diskFiles.Keys) + @($zipFiles.Keys) | Sort-Object -Unique)) {
             if (-not $zipFiles.ContainsKey($key)) { $zipDiffers = $true; Write-Host "  missing in the ZIP: $key" }
             elseif (-not $diskFiles.ContainsKey($key)) { $zipDiffers = $true; Write-Host "  only in the ZIP: $key" }
-            elseif ($zipFiles[$key].TrimStart([char]0xFEFF) -cne $diskFiles[$key].TrimStart([char]0xFEFF)) { $zipDiffers = $true; Write-Host "  different content: $key" }
+            elseif (-not [string]::Equals($zipFiles[$key].TrimStart([char]0xFEFF), $diskFiles[$key].TrimStart([char]0xFEFF), [System.StringComparison]::Ordinal)) { $zipDiffers = $true; Write-Host "  different content: $key" }
         }
         if ($zipDiffers) {
             Write-CheckError -File $zipName -Message "$($package.Name): the ZIP does not contain the committed package files - rebuild and commit the ZIP"

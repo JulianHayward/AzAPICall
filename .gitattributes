@@ -1,0 +1,5 @@
+# Line endings: text files are stored with LF and checked out as the platform and Git settings ask; the build consistency
+# check (pwsh/module/testBuildConsistency.ps1) then compares the rebuilt packages whatever core.autocrlf is
+* text=auto
+# the packages as ZIP archives
+*.zip binary

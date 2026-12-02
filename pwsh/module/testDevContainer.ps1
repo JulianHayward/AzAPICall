@@ -41,7 +41,8 @@ Write-CheckResult -Ok ([bool]$git) -Message 'git available'
 
 $manifest = Import-PowerShellDataFile -LiteralPath ./pwsh/module/dev/AzAPICall/AzAPICall.psd1
 $module = Import-Module ./pwsh/module/dev/AzAPICall/AzAPICall.psd1 -Force -PassThru
-Write-CheckResult -Ok ($module.Version -eq [version]$manifest.ModuleVersion -and [bool](Get-Command -Module $module.Name -Name AzAPICall, AzAPICallBatch, initAzAPICall -ErrorAction SilentlyContinue)) -Message "development manifest imports (AzAPICall $($module.Version))"
+$commands = @(Get-Command -Module $module.Name -Name AzAPICall, AzAPICallBatch, initAzAPICall -ErrorAction SilentlyContinue)
+Write-CheckResult -Ok ($module.Version -eq [version]$manifest.ModuleVersion -and $commands.Count -eq 3) -Message "development manifest imports (AzAPICall $($module.Version); $($commands.Count) of 3 commands: AzAPICall, AzAPICallBatch, initAzAPICall)"
 Remove-Module $module.Name -Force
 
 $analyzer = @(Invoke-ScriptAnalyzer -Path ./pwsh/module/testDevContainer.ps1 -Settings ./.github/linters/.powershell-psscriptanalyzer.psd1)

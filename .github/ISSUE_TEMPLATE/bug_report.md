@@ -11,7 +11,7 @@ assignees: ''
 an issue - report it privately: SECURITY.md -->
 
 **AzAPICall version**
-`(Get-Module AzAPICall).Version` (or AzAPICallBeta) - please only report a bug if you are running the latest version
+`(Get-Module AzAPICall).Version` and, for a prerelease such as 2.1.0-preview1, `(Get-Module AzAPICall).PrivateData.PSData.Prerelease` (or the same for AzAPICallBeta) - please only report a bug if you are running the latest version
 
 **PowerShell version**
 `$PSVersionTable.PSVersion`

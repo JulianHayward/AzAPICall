@@ -472,6 +472,7 @@ function AzAPICallBatch {
             $itemResult.Error = $null
             $workItem.RetryState.TokenRefresh = 0
             $workItem.RetryState.Throttle = 0
+            $workItem.RetryState.ThrottleWaitSeconds = 0.0
             if ($workItem.IsResourceGraph -and $useSharedCooldown) {
                 #Azure Resource Graph quota used up: wait for its reset instead of sending queries that would be throttled
                 $quotaHeaders = convertHeaders -headers $headers
@@ -572,6 +573,11 @@ function AzAPICallBatch {
             $workItem.UnexpectedErrorCount++
             if ($workItem.UnexpectedErrorCount -lt 7) {
                 $waitSeconds = @(1, 1, 2, 4, 8, 16, 32, 64, 128)[$workItem.UnexpectedErrorCount]
+                #a wait the server asks for (Retry-After) is honoured, capped like any other single wait
+                $unexpectedRetryAfterSeconds = azAPICallGetRetryAfterSeconds -Headers (convertHeaders -headers $headers)
+                if ($throttleSettings.honourRetryAfter -and $unexpectedRetryAfterSeconds -gt $waitSeconds) {
+                    $waitSeconds = [Math]::Min([double]$unexpectedRetryAfterSeconds, [double]$throttleSettings.maxWaitSeconds)
+                }
                 Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $($workItem.CurrentTask) try #$($workItem.UnexpectedErrorCount) 'unexpectedError' occurred (trying 6 times); wait $waitSeconds seconds"
                 $workItem.NotBeforeTicks = $nowTicks + [long]($waitSeconds * [TimeSpan]::TicksPerSecond)
                 return

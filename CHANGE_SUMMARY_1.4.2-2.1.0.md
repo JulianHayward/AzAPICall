@@ -2,6 +2,8 @@
 
 2.1.0 is the first release after 1.4.2. Version 2.0.0 was not published on its own; its changes are part of this summary. AzAPICallBeta 2.1.0 has the same content (it was 1.3.3.2).
 
+AzAPICall 2.1.0 is published first as the prerelease `2.1.0-preview1` on the PowerShell Gallery: `Install-Module -Name AzAPICall -AllowPrerelease`, or `-RequiredVersion '2.1.0-preview1' -AllowPrerelease` to pin it. Without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
+
 - **Throttling:** `Retry-After` is honoured, throttled requests share their wait per quota (also across `ForEach-Object -Parallel` runspaces), and every call has a retry budget.
 - **New `AzAPICallBatch`:** many requests in one call, sent as Microsoft Graph `$batch` and, opt-in, ARM `/batch` envelopes.
 - **New endpoint `MonitorMetrics`:** the Azure Monitor metrics batch API.
@@ -32,9 +34,9 @@ It is a major version because the error handler (RuleSet) contract changed and s
   - Cost Management query.
   - Microsoft Graph: per first path segment.
   - Other endpoints: per host.
-- **5xx responses** with `Retry-After` wait at least that long.
+- **5xx responses** with `Retry-After` wait at least that long (up to `maxWaitSeconds`, 300 seconds by default), also without a body or with a body that is not JSON.
 - **HTTP 529** (overloaded) is handled as throttling for every endpoint, with exponential waits (2, 4, 8, 16, 32, then 60 seconds) unless the answer carries `Retry-After`.
-- **Throttle budget per call:** `maxThrottleRetries` (consecutive retries; unlimited by default, as before) and `maxThrottleWaitSeconds` (cumulative wait; default 1800). In 1.4.2 a permanently throttled request retried forever.
+- **Throttle budget per request:** `maxThrottleRetries` (consecutive retries; unlimited by default, as before) and `maxThrottleWaitSeconds` (total wait until the request succeeds; default 1800). Both start again after every successful response, so each page of a long list has the full budget. In 1.4.2 a permanently throttled request retried forever.
 - **New settings** in `$azAPICallConf['throttleSettings']`, created by `initAzAPICall`: `honourRetryAfter`, `shareCooldown`, `maxWaitSeconds`, `jitterMilliseconds`, `maxThrottleRetries`, `maxThrottleWaitSeconds`, `maxTokenRefresh`. See README, "Throttling and retries".
 
 ## New: AzAPICallBatch
@@ -106,10 +108,12 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - the envelopes of `AzAPICallBatch`
 
   A write is not retried, because it could run twice if sent again (for example a Logs Ingestion `POST`). Errors without a body, or with a body that is not JSON, are retried as before, for any method.
-- **429 and 529 are always throttling, whatever the body says.** Both cases below are now handled by the throttle rule, in `AzAPICall` and for batch items: `Retry-After` is honoured, the wait is shared on the quota, and the throttle budget applies.
+- **429 and 529 are always throttling, whatever the body says.** The cases below are now handled by the throttle rule, in `AzAPICall` and for batch items: `Retry-After` is honoured, the wait is shared on the quota, and the throttle budget applies.
   - **A body that is not JSON** (for example a gateway's HTML page) took the unexpected-error path, with short waits, `Retry-After` ignored, and the call ending after 7 requests.
   - **A body code that means a transient server error** (for example Microsoft Graph answering 429 with `UnknownError`; also `ServiceUnavailable`, `InternalServerError` and the like) was retried as a 5xx error. The wait was not shared with other requests on the same quota, and the throttle budget did not apply.
-- **The endpoint is taken from the host only:** for a URI without a path, the text after the host (query or fragment) could decide the endpoint, and so which token was sent. Storage, Monitor ingestion and Kusto, and the new `MonitorMetrics`, now match only the host and port.
+  - **A Policy compliance summary** (`POST .../policyStates/latest/summarize`) answered 429 or 529 without an error code returned `ResponseTooLarge` at once, the value that means "skip this scope", for a request that was only throttled.
+  - **Tasks named `getTenantId for subscriptionId '*'`** returned `unexpected` for a 429 with a code such as `TooManyRequests`, instead of waiting.
+- **Security - the endpoint is taken from the host only:** for a URI without a path, the text after the host (query or fragment) could decide the endpoint, and so which token was sent, and to which host. For example, 1.4.2 sent a Storage token to `example.org` for `https://example.org?x=.core.windows.net`. This needs a caller that passes such a URI. Storage, Monitor ingestion and Kusto, and the new `MonitorMetrics`, now match only the host and port.
 - **Errors of `Getting Resource Properties*` tasks get the normal handling:** a rule for this task name (used by AzGovViz) returned `ResourceOrResourcegroupNotFound` for `ResourceGroupNotFound` and `ResourceNotFound`. It also kept every other error away from the rules after it:
   - a 429 was not waited for
   - `AuthorizationFailed` and `InsufficientPermissions` were not retried

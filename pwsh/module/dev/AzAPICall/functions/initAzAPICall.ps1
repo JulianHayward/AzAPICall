@@ -83,7 +83,7 @@
         maxWaitSeconds         = 300 #cap for a single wait
         jitterMilliseconds     = 500 #random extra wait after a shared cool-down, so parallel callers do not retry at the same instant
         maxThrottleRetries     = 0 #consecutive throttled retries per call; 0 = unlimited
-        maxThrottleWaitSeconds = 1800 #cumulative throttle wait per call; 0 = unlimited
+        maxThrottleWaitSeconds = 1800 #cumulative throttle wait until a request succeeds (each page of a list starts again); 0 = unlimited
         maxTokenRefresh        = 2 #consecutive token refreshes per call
     }
     #quota scope -> UTC ticks before which requests on that scope wait; shared across runspaces through the configuration

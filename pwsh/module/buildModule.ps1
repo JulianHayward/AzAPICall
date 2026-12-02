@@ -74,11 +74,12 @@ if ($beta) {
         Throw
     }
 
-    Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
-        Write-Host ' processing:' $PSItem.Name
-        $fileContent = Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose
-        $fileContent | Add-Content -Path .\pwsh\module\build\AzAPICallBeta\functions\AzAPICallFunctions.ps1 -Verbose
-    }
+    #the combined file is written once (one Add-Content per function file let a scanner lock the file between two writes)
+    $combinedFunctions = (Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
+            Write-Host ' processing:' $PSItem.Name
+            (Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose) + [Environment]::NewLine
+        }) -join ''
+    Set-Content -Path .\pwsh\module\build\AzAPICallBeta\functions\AzAPICallFunctions.ps1 -Value $combinedFunctions -NoNewline -Verbose
 
     try {
         Copy-Item -Path .\pwsh\module\dev\AzAPICall\AzAPICallBeta.psd1 -Destination .\pwsh\module\build\AzAPICallBeta -Verbose -ErrorAction Stop
@@ -169,11 +170,12 @@ else {
         Throw
     }
 
-    Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
-        Write-Host ' processing:' $PSItem.Name
-        $fileContent = Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose
-        $fileContent | Add-Content -Path .\pwsh\module\build\AzAPICall\functions\AzAPICallFunctions.ps1 -Verbose
-    }
+    #the combined file is written once (one Add-Content per function file let a scanner lock the file between two writes)
+    $combinedFunctions = (Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
+            Write-Host ' processing:' $PSItem.Name
+            (Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose) + [Environment]::NewLine
+        }) -join ''
+    Set-Content -Path .\pwsh\module\build\AzAPICall\functions\AzAPICallFunctions.ps1 -Value $combinedFunctions -NoNewline -Verbose
 
     try {
         Copy-Item -Path .\pwsh\module\dev\AzAPICall\AzAPICall.psd1 -Destination .\pwsh\module\build\AzAPICall -Verbose -ErrorAction Stop

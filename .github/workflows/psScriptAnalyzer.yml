@@ -36,11 +36,13 @@ jobs:
         uses: microsoft/psscriptanalyzer-action@6b2948b1944407914a58661c49941824d149734f # v1.1
         with:
           # Check https://github.com/microsoft/action-psscriptanalyzer for more info about the options.
-          path: .\pwsh
+          path: ./pwsh
           recurse: true
           # the rules excluded for this code base (also used by pwsh/module/testScriptAnalyzer.ps1)
-          settings: .\.github\linters\.powershell-psscriptanalyzer.psd1
+          settings: ./.github/linters/.powershell-psscriptanalyzer.psd1
           output: results.sarif
+          # the generated packages are copies of pwsh/module/dev: without this, each finding shows three times (regex on the path)
+          ignorePattern: 'pwsh[\\/]module[\\/]build[\\/]'
 
       # Upload the SARIF file generated in the previous step
       - name: Upload SARIF results file

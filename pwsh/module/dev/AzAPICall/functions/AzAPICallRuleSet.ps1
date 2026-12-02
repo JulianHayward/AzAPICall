@@ -26,6 +26,7 @@ function AzAPICallErrorHandler {
     }
 
     #429 and 529 are throttling whatever their body code says (Microsoft Graph answers some 429s with 'UnknownError'): the throttle rule below takes them
+    #(also skipped by the getTenantId and policy compliance rules)
     if ($actualStatusCode -ne 429 -and $actualStatusCode -ne 529 -and ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499)) {
         $maxTries = 15
         if ($tryCounter -gt $maxTries) {
@@ -75,7 +76,9 @@ function AzAPICallErrorHandler {
     }
 
     #region getTenantId for subscriptionId
-    if ($currentTask -like "getTenantId for subscriptionId '*'" -and $uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/subscriptions/*" ) {
+    #429 and 529 are throttling whatever their body says: this rule, the policy compliance rule and the transient 5xx rule
+    #leave them to the throttle rule below
+    if ($currentTask -like "getTenantId for subscriptionId '*'" -and $uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/subscriptions/*" -and $actualStatusCode -ne 429 -and $actualStatusCode -ne 529) {
         Logging -preventWriteOutput $true -logMessage "[AzAPICallErrorHandler $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask"
         $return = [System.Collections.ArrayList]@()
         if ($catchResult.error.code -eq 'SubscriptionNotFound' -and $actualStatusCode -eq 404) {
@@ -176,7 +179,7 @@ function AzAPICallErrorHandler {
     }
 
     elseif (
-        $getARMPolicyComplianceStates -and (
+        $getARMPolicyComplianceStates -and $actualStatusCode -ne 429 -and $actualStatusCode -ne 529 -and (
             $catchResult.error.code -like '*ResponseTooLarge*' -or
             -not $catchResult.error.code
         )
@@ -777,6 +780,9 @@ function AzAPICallErrorHandler {
             }
             else {
                 $sleepSec = @(3, 7, 12, 20, 30, 45, 60)[$tryCounter]
+                if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSec) {
+                    $sleepSec = $retryAfterSeconds
+                }
                 Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - (plain : $catchResult) - AzAPICall: try again in $sleepSec second(s)"
                 $doRetry = $true
                 $response = @{
@@ -788,6 +794,9 @@ function AzAPICallErrorHandler {
         }
         elseif (-not $catchResult.code -and -not $catchResult.error.code -and -not $catchResult.message -and -not $catchResult.error.message -and $catchResult -and $tryCounter -lt 6) {
             $sleepSec = @(3, 7, 12, 20, 30, 45, 60)[$tryCounter]
+            if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSec) {
+                $sleepSec = $retryAfterSeconds
+            }
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - (plain : $catchResult) - AzAPICall: try again in $sleepSec second(s)"
             $doRetry = $true
             $response = @{

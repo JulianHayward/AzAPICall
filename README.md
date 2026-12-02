@@ -6,6 +6,8 @@ AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer t
 
 What changed since 1.4.2: [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2.1.0.md) (throttling: `Retry-After`, shared waits, retry budgets; `AzAPICallBatch`; Azure Monitor metrics batch API; fixes; breaking for custom RuleSets and multi-page Storage listings).
 
+2.1.0 is published first as the prerelease `2.1.0-preview1` on the PowerShell Gallery. Install it with `Install-Module -Name AzAPICall -AllowPrerelease`; without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
+
 ## Table of contents
 
 - [AzAPICall](#azapicall)
@@ -39,7 +41,8 @@ What changed since 1.4.2: [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2
 ### Get & Set AzAPICall PowerShell module
 
 ```POWERSHELL
-Install-Module -Name AzAPICall
+#2.1.0 is a prerelease for now (2.1.0-preview1); without -AllowPrerelease, Install-Module installs 1.4.2
+Install-Module -Name AzAPICall -AllowPrerelease
 #Import-Module -Name AzAPICall
 ```
 
@@ -361,14 +364,14 @@ $azAPICallConf['throttleSettings'].maxThrottleWaitSeconds = 3600
 | `maxWaitSeconds` | `300` | Upper limit for a single wait. |
 | `jitterMilliseconds` | `500` | Random extra wait after a shared wait, so parallel callers do not retry at the same moment. |
 | `maxThrottleRetries` | `0` | Consecutive throttled retries per call; `0` means unlimited. |
-| `maxThrottleWaitSeconds` | `1800` | Total throttle wait per call; `0` means unlimited. |
+| `maxThrottleWaitSeconds` | `1800` | Total throttle wait of a request until it succeeds; each page of a list starts again. `0` means unlimited. |
 | `maxTokenRefresh` | `2` | Consecutive token refreshes per call after authentication errors. |
 
 `AuthorizationFailed` responses are retried up to 5 times per call; each call has its own count.
 
 HTTP 529 (Azure Monitor metrics batch API) is handled as throttling: without `Retry-After`, AzAPICall waits 2, 4, 8, 16, 32 and then 60 seconds. A 429 or 529 is always handled as throttling, whatever its body says: also when the body is not JSON (for example a gateway's HTML page) or carries a code that otherwise means a transient server error (Microsoft Graph answers some 429s with `UnknownError`).
 
-Server errors are retried for every method: 500 and 502 up to 15 times (16 requests), errors without a body up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). A 503 or 504 with a JSON error body that no other rule handles is retried only for reads, because a write sent again could run twice. Reads are `GET`, `HEAD`, the `POST`s that only read (Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch), and `metrics:getBatch`), and the envelopes of `AzAPICallBatch`, which carry reads only.
+Server errors are retried for every method: 500 and 502 up to 15 times (16 requests), errors without a body up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). When a server error carries `Retry-After`, AzAPICall waits at least that long (up to `maxWaitSeconds`). A 503 or 504 with a JSON error body that no other rule handles is retried only for reads, because a write sent again could run twice. Reads are `GET`, `HEAD`, the `POST`s that only read (Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch), and `metrics:getBatch`), and the envelopes of `AzAPICallBatch`, which carry reads only.
 
 ### AzAPICall Tracking
 
@@ -438,7 +441,7 @@ If you are using a PowerShell script within a pipeline and an `OIDC` service con
       ScriptType: 'InlineScript'
       Inline: |
         try {
-            Install-Module -Name 'AzAPICall' -RequiredVersion '2.1.0' -ErrorAction Stop
+            Install-Module -Name 'AzAPICall' -RequiredVersion '2.1.0-preview1' -AllowPrerelease -ErrorAction Stop
         }
         catch {
             Write-Warning '33596ac3-5aab-4704-aef2-e1de6ac71f05'
