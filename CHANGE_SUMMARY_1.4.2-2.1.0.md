@@ -107,13 +107,14 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - the `POST`s that only read: Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions, and `metrics:getBatch`
   - the envelopes of `AzAPICallBatch`
 
-  A write is not retried, because it could run twice if sent again (for example a Logs Ingestion `POST`). Errors without a body, or with a body that is not JSON, are retried as before, for any method.
+  Such a write is not retried, because it could run twice if sent again (for example a Logs Ingestion `POST`). Unchanged from 1.4.2: errors without a body, errors with a body that is not JSON, and 5xx answers whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`) are retried for any method, writes included.
 - **429 and 529 are throttling, whatever the body says** (only an authorization or token error code in the body, such as `AuthorizationFailed`, takes its own rule). The cases below are now handled by the throttle rule, in `AzAPICall` and for batch items: `Retry-After` is honoured, the wait is shared on the quota, and the throttle budget applies.
   - **A body that is not JSON** (for example a gateway's HTML page) took the unexpected-error path, with short waits, `Retry-After` ignored, and the call ending after 7 requests.
   - **A body code that means a transient server error** (for example Microsoft Graph answering 429 with `UnknownError`; also `ServiceUnavailable`, `InternalServerError` and the like) was retried as a 5xx error. The wait was not shared with other requests on the same quota, and the throttle budget did not apply.
   - **A Policy compliance summary** (`POST .../policyStates/latest/summarize`) answered 429 or 529 without an error code returned `ResponseTooLarge` at once, the value that means "skip this scope", for a request that was only throttled.
   - **Tasks named `getTenantId for subscriptionId '*'`** returned `unexpected` for a 429 with a code such as `TooManyRequests`, instead of waiting.
 - **Security - the endpoint is taken from the host only:** for a URI without a path, the text after the host (query or fragment) could decide the endpoint, and so which token was sent, and to which host. For example, 1.4.2 sent a Storage token to `example.org` for `https://example.org?x=.core.windows.net`. This needs a caller that passes such a URI. Storage, Monitor ingestion and Kusto, and the new `MonitorMetrics`, now match only the host and port.
+- **Security - the bearer token is no longer kept in the API call tracking:** for a request that failed, `arrayAPICallTracking` kept the exception (`RawException`) with the request it was thrown for, including its `Authorization` header. Exporting the tracking (for example with `ConvertTo-Json`, as shown in the README) wrote the live token. The header is now removed before the exception is stored; the rest of `RawException` is unchanged.
 - **Errors of `Getting Resource Properties*` tasks get the normal handling:** a rule for this task name (used by AzGovViz) returned `ResourceOrResourcegroupNotFound` for `ResourceGroupNotFound` and `ResourceNotFound`. It also kept every other error away from the rules after it:
   - a 429 was not waited for
   - `AuthorizationFailed` and `InsufficientPermissions` were not retried
@@ -130,6 +131,19 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 - **OIDC token exchange uses POST (backlog finding 1):** the GitHub Actions and Azure DevOps fallback sent the token request as GET.
 - **No stale state between attempts:** status, error body and exception are reset for each attempt. A 401 followed by a 503 with an empty body no longer triggers a second token refresh.
 - Removes a leftover `Write-Host` that printed the error body of `OperationNotAllowed` throttling responses.
+- **Smaller fixes** (all also in 1.4.2):
+  - A request answered "The offer MS-AZR-0110P is not supported" was retried for ever; it now ends after 15 tries, per `unhandledErrorAction`.
+  - A repeated `nextLink` written with the default port (`https://management.azure.com:443/...`) was not recognised as repeated, and `:443` was also removed from the path and query; it is now removed from the host part only, before the comparison. A URI or link with `:443` after a known host is accepted (ARM writes it in some links).
+  - `-listenOn StatusCode` returned `0` for a request that got no HTTP response (for example a TLS or connection error); such a request is now retried and then ends per `unhandledErrorAction`.
+  - With OIDC (GitHub Actions, Azure DevOps), a Kusto token from the fallback token request was stored under the wrong key and not found for the cluster.
+  - With `initAzAPICall -WriteMethod Output`, the log lines of the subscription and ARM location checks became part of the returned configuration.
+  - An endpoint suffix that is missing from the configuration matched every host; for clouds without a Logs Ingestion endpoint, `MonitorIngest` is no longer set to the incomplete suffix `.ingest.`.
+  - An Azure Resource Graph answer in table format (`resultFormat` `table`) or without `data` ended `-listenOn Content` with an exception.
+  - Storage answers that end the call (`AuthorizationPermissionDenied`, `AuthorizationPermissionMismatch`, `AuthorizationFailure`, `ResourceUnavailable`, token refresh budget exhausted) were missing from `arrayAPICallTracking`.
+  - `-consistencyLevel` replaced the request headers, so a regional ARM or Kusto request was sent without its token.
+  - A Kusto URI with a query right after the host (`https://<cluster>?...`) requested a token for the wrong audience.
+  - `HEAD` answered 404 waited 7 seconds before it ended.
+  - A missing endpoint in the Az context ended `initAzAPICall` with a parameter error instead of the intended message, and `getJWTDetails` did not recognise a token that is not a JWT.
 
 All items of the 1.4.2 backlog (`CHANGE_SUMMARY_1.4.1-1.4.2.md`) are resolved.
 

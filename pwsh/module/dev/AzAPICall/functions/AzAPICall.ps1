@@ -44,7 +44,7 @@ function AzAPICall {
     Parameter description
 
     .EXAMPLE
-    PS C:\> $aadgroups = AzAPICall -uri "https://graph.microsoft.com/v1.0/groups?`$top=999&`$filter=(mailEnabled eq false and securityEnabled eq true)&`$select=id,createdDateTime,displayName,description&`$orderby=displayName asc" -method "GET" -currentTask "Microsoft Graph API: Get - Groups" -listenOn "Value" -consistencyLevel "eventual" -noPaging $true
+    PS C:\> $aadgroups = AzAPICall -uri "https://graph.microsoft.com/v1.0/groups?`$top=999&`$filter=(mailEnabled eq false and securityEnabled eq true)&`$select=id,createdDateTime,displayName,description&`$orderby=displayName asc" -method "GET" -currentTask "Microsoft Graph API: Get - Groups" -listenOn "Value" -consistencyLevel "eventual" -noPaging
 
     .NOTES
     General notes
@@ -219,6 +219,7 @@ function AzAPICall {
         #reset per attempt: never evaluate a status, body or exception left over from a previous attempt
         $catchResult = $null
         $catchResultPlain = $null
+        $storageExit = $null
         $rawException = $null
         $azAPIRequest = $null
         $actualStatusCode = $null
@@ -234,11 +235,11 @@ function AzAPICall {
             throw "Error - check uri: '$uri'"
         }
 
-        $uriSplitted = $uri.split('/')
         $targetEndpoint = azAPICallGetTargetEndpoint -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration
 
         if ($targetEndpoint -eq 'Kusto') {
-            $targetCluster = "$($uriSplitted[0])//$($uriSplitted[2])"
+            #scheme and host only (a query or fragment right after the host is not part of the cluster, the token audience)
+            $targetCluster = "$($parsedUri.Scheme)://$($parsedUri.Host)"
             if (-not $AzAPICallConfiguration['htBearerAccessToken'].($targetCluster)) {
                 $null = createBearerToken -targetEndPoint $targetEndpoint -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
             }
@@ -290,11 +291,8 @@ function AzAPICall {
             }
 
             if ($consistencyLevel) {
-                $Header = @{
-                    'Content-Type'     = 'application/json';
-                    'Authorization'    = "Bearer $($AzAPICallConfiguration['htBearerAccessToken'].$targetEndpoint)";
-                    'ConsistencyLevel' = "$consistencyLevel"
-                }
+                #added to the header above, which already carries the right token (regional ARM and Kusto store theirs elsewhere)
+                $Header['ConsistencyLevel'] = "$consistencyLevel"
             }
         }
 
@@ -370,19 +368,16 @@ function AzAPICall {
                         $retryState.TokenRefresh++
                         if ($retryState.TokenRefresh -gt $throttleSettings.maxTokenRefresh) {
                             Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
-                            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
-                                setCallInfo -outcome 'Failed' -reason "token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint)"
-                                break
-                            }
-                            else {
-                                throw 'Error - check the last console output for details'
-                            }
+                            #ends the call after this attempt is tracked (below)
+                            $storageExit = 'TokenRefreshBudgetExhausted'
                         }
-                        Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - try #$tryCounter; returned: (StatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))) '$($catchResult.error.code)' | '$($catchResult.error.message)' - requesting new bearer token ($targetEndpoint)"
-                        $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
-                        Start-Sleep -Seconds 2
-                        $saTokenRefreshed = $true
-                        $notTryCounter = $true
+                        else {
+                            Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - try #$tryCounter; returned: (StatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))) '$($catchResult.error.code)' | '$($catchResult.error.message)' - requesting new bearer token ($targetEndpoint)"
+                            $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                            Start-Sleep -Seconds 2
+                            $saTokenRefreshed = $true
+                            $notTryCounter = $true
+                        }
                     }
                     elseif ($targetEndpoint -eq 'Storage' -and ($catchResult -like '*AuthorizationFailure*' -or $catchResult -like '*AuthorizationPermissionDenied*' -or $catchResult -like '*AuthorizationPermissionMismatch*' -or $catchResult -like '*name or service not known*')) {
                         if ($catchResult -like '*AuthorizationPermissionDenied*' -or $catchResult -like '*AuthorizationPermissionMismatch*') {
@@ -397,25 +392,21 @@ function AzAPICall {
                                 Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - Contribution request: please verify if the Storage Account's ResourceGroup '$($saResourceGroupName)' is a managed Resource Group, if yes please check if the Resource Group Name is listed here: https://github.com/JulianHayward/AzSchnitzels/blob/main/info/managedResourceGroups.txt"
                             }
 
+                            #returned after this attempt is tracked (below)
                             if ($catchResult -like '*AuthorizationPermissionDenied*') {
-                                setCallInfo -outcome 'Returned'
-                                return 'AuthorizationPermissionDenied'
+                                $storageExit = 'AuthorizationPermissionDenied'
                             }
-                            if ($catchResult -like '*AuthorizationPermissionMismatch*') {
-                                setCallInfo -outcome 'Returned'
-                                return 'AuthorizationPermissionMismatch'
+                            elseif ($catchResult -like '*AuthorizationPermissionMismatch*') {
+                                $storageExit = 'AuthorizationPermissionMismatch'
                             }
                         }
-
-                        if ($catchResult -like '*AuthorizationFailure*') {
+                        elseif ($catchResult -like '*AuthorizationFailure*') {
                             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> $catchResult -> returning string 'AuthorizationFailure'"
-                            setCallInfo -outcome 'Returned'
-                            return 'AuthorizationFailure'
+                            $storageExit = 'AuthorizationFailure'
                         }
-                        if ($catchResult -like '*name or service not known*') {
+                        elseif ($catchResult -like '*name or service not known*') {
                             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> $catchResult -> returning string 'ResourceUnavailable'"
-                            setCallInfo -outcome 'Returned'
-                            return 'ResourceUnavailable'
+                            $storageExit = 'ResourceUnavailable'
                         }
                     }
                     elseif ($actualStatusCode -eq 429 -or $actualStatusCode -eq 529) {
@@ -433,6 +424,16 @@ function AzAPICall {
         }
         $endAPICall = Get-Date
         $durationAPICall = New-TimeSpan -Start $startAPICall -End $endAPICall
+
+        #the exception keeps the request it was thrown for, including the bearer token: remove the token before the exception
+        #is kept in the API call tracking (callers export the tracking, for example with ConvertTo-Json)
+        if ($rawException) {
+            foreach ($requestMessage in @($rawException.TargetObject, $rawException.Exception.Response.RequestMessage)) {
+                if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
+                    $null = $requestMessage.Headers.Remove('Authorization')
+                }
+            }
+        }
 
         if (-not $notTryCounter) {
             $tryCounter++
@@ -464,6 +465,21 @@ function AzAPICall {
                 RawException                         = $rawException
             })
 
+        #Storage answers that end the call (see the catch block above), now that the attempt is tracked
+        if ($storageExit -eq 'TokenRefreshBudgetExhausted') {
+            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                setCallInfo -outcome 'Failed' -reason "token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint)"
+                break
+            }
+            else {
+                throw 'Error - check the last console output for details'
+            }
+        }
+        elseif ($storageExit) {
+            setCallInfo -outcome 'Returned'
+            return $storageExit
+        }
+
         if ($saTokenRefreshed) {
             $saTokenRefreshed = $false
         }
@@ -479,7 +495,8 @@ function AzAPICall {
                 debugAzAPICall -debugMessage 'unexpectedError: false'
                 if ($actualStatusCode -notin 200..204) {
                     #if the token has exired it would only return statuscode 401 (ExpiredAuthenticationToken) and not the actual statuscode
-                    if ($listenOn -eq 'StatusCode' -and ($actualStatusCode -ne 401 -and $catchResult.error.code -ne 'ExpiredAuthenticationToken')) {
+                    #an exception without an HTTP response has no status to return: it goes to the error rules (retried, then per unhandledErrorAction)
+                    if ($listenOn -eq 'StatusCode' -and $actualStatusCode -is [int] -and ($actualStatusCode -ne 401 -and $catchResult.error.code -ne 'ExpiredAuthenticationToken')) {
                         setCallInfo -outcome 'Success'
                         return [int32]$actualStatusCode
                     }
@@ -488,6 +505,11 @@ function AzAPICall {
                         if ($skipOnErrorCode -and $actualStatusCode -in $skipOnErrorCode) {
                             debugAzAPICall -debugMessage "skipOnErrorCode: '$($skipOnErrorCode-join ', ')' == apiStatusCode: '$($actualStatusCode)' -> skip"
                             setCallInfo -outcome 'Skipped'
+                            break
+                        }
+                        #HEAD 404: the answer (does not exist) is final; there is no body for an error rule to look at
+                        if ($method -eq 'HEAD' -and $actualStatusCode -eq 404) {
+                            setCallInfo -outcome 'Success'
                             break
                         }
 

@@ -213,13 +213,21 @@ function AzAPICallErrorHandler {
     }
 
     elseif ($catchResult.error.message -like '*The offer MS-AZR-0110P is not supported*') {
-        Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: seems we´re hitting a malicious endpoint .. try again in $tryCounter second(s)"
-        $doRetry = $true
-        $response = @{
-            action            = 'retry' #break or return or returnCollection or retry
-            retryAfterSeconds = $tryCounter #AzAPICall waits
+        #bounded like the transient rule: the answer does not change for ever
+        $maxTries = 15
+        if ($tryCounter -gt $maxTries) {
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: exit (after $maxTries tries)"
+            $exitMsg = "AzAPICall: exit (after $maxTries tries)"
         }
-        return $response
+        else {
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: seems we´re hitting a malicious endpoint .. try again in $tryCounter second(s)"
+            $doRetry = $true
+            $response = @{
+                action            = 'retry' #break or return or returnCollection or retry
+                retryAfterSeconds = $tryCounter #AzAPICall waits
+            }
+            return $response
+        }
     }
 
     #the error codes are part of the condition: any other error of this task (429, AuthorizationFailed, ...) goes to the rules below

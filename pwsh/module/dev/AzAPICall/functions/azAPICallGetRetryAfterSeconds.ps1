@@ -24,10 +24,13 @@ function azAPICallGetRetryAfterSeconds {
             $number = 0.0
             $date = [DateTimeOffset]::MinValue
             if ([double]::TryParse($headerValue, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
-                if ($number -ge 0) { $null = $candidates.Add($number) }
+                #Infinity and NaN parse as numbers too: only finite values count
+                if ([double]::IsFinite($number) -and $number -ge 0) { $null = $candidates.Add($number) }
             }
             elseif ([DateTimeOffset]::TryParse($headerValue, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$date)) {
-                $null = $candidates.Add([Math]::Max(0, ($date - [DateTimeOffset]::UtcNow).TotalSeconds))
+                #the clock is read through azAPICallUtcNowTicks, like all throttle timing (tests replace it)
+                $now = [DateTimeOffset]::new((azAPICallUtcNowTicks), [TimeSpan]::Zero)
+                $null = $candidates.Add([Math]::Max(0.0, ($date - $now).TotalSeconds))
             }
         }
     }
@@ -38,5 +41,8 @@ function azAPICallGetRetryAfterSeconds {
         }
     }
     if ($candidates.Count -eq 0) { return $null }
-    return [int][Math]::Max(1, [Math]::Ceiling(($candidates | Measure-Object -Maximum).Maximum))
+    #capped at one day before the cast: a huge value (9999999999, a far-future date) must not overflow [int] and end the call;
+    #AzAPICall caps a single wait at maxWaitSeconds anyway
+    $maximum = [Math]::Min(86400.0, [double]($candidates | Measure-Object -Maximum).Maximum)
+    return [int][Math]::Max(1.0, [Math]::Ceiling($maximum))
 }

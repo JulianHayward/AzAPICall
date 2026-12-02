@@ -46,6 +46,7 @@ The built-in error handler (`AzAPICallErrorHandler` in [AzAPICallRuleSet.ps1](pw
 
 | Group | Variables |
 | --- | --- |
+| Configuration and call | `$AzAPICallConfiguration`, `$internalCallInfo` (set for the calls of `AzAPICallBatch`, for example `ReadOnlyEnvelope`; `$null` otherwise) |
 | Request and response | `$uri`, `$method`, `$body`, `$currentTask`, `$targetEndpoint`, `$targetCluster`, `$listenOn`, `$validateAccess`, `$unhandledErrorAction` |
 | Result of the attempt | `$actualStatusCode`, `$actualStatusCodePhrase`, `$catchResult` (parsed error body, or the plain text), `$rawException`, `$retryAfterSeconds` (wait requested by the server, or `$null`) |
 | Retry state | `$tryCounter`, `$retryAuthorizationFailed` (limit), `$retryState` (per-call counters; the handler may update them), `$throttleSettings` |

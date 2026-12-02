@@ -188,7 +188,7 @@
                         }
                         $createdBearerToken = (createBearerTokenFromLoginEndPoint @createBearerTokenFromLoginEndPointSplat)
                         Start-Sleep -Seconds 2
-                        setBearerAccessToken -createdBearerToken $createdBearerToken -targetEndPoint $targetEndPoint -AzAPICallConfiguration $AzAPICallConfiguration
+                        setBearerAccessToken -createdBearerToken $createdBearerToken -targetEndPoint $targetEndPoint -targetCluster $TargetCluster -AzAPICallConfiguration $AzAPICallConfiguration
                     }
                     else {
                         Logging -preventWriteOutput $true -logMessage " -ERROR: OIDC GH - Not 'ClientAssertionCredential authentication failed'. `$_: $($_)"
@@ -246,7 +246,7 @@
                         }
                         $createdBearerToken = (CreateBearerTokenFromLoginEndPoint @createBearerTokenFromLoginEndPointSplat)
                         Start-Sleep -Seconds 2
-                        setBearerAccessToken -createdBearerToken $createdBearerToken -targetEndPoint $targetEndPoint -AzAPICallConfiguration $AzAPICallConfiguration
+                        setBearerAccessToken -createdBearerToken $createdBearerToken -targetEndPoint $targetEndPoint -targetCluster $TargetCluster -AzAPICallConfiguration $AzAPICallConfiguration
                     }
                     else {
                         Logging -preventWriteOutput $true -logMessage " -ERROR: OIDC ADO - Not 'ClientAssertionCredential authentication failed'. `$_: $($_)"

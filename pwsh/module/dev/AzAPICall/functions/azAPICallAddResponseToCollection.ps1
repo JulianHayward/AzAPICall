@@ -31,7 +31,14 @@ function azAPICallAddResponseToCollection {
     }
     if ($listenOn -eq 'Content') {
         if ($isResourceGraph) {
-            $null = $collection.AddRange($content.data)
+            #rows (resultFormat objectArray) are added one by one; a table (resultFormat table: columns and rows) is added as
+            #one object; no data adds nothing
+            if ($content.data -is [System.Collections.ICollection]) {
+                $null = $collection.AddRange($content.data)
+            }
+            elseif ($null -ne $content.data) {
+                $null = $collection.Add($content.data)
+            }
         }
         else {
             $null = $collection.Add($content)

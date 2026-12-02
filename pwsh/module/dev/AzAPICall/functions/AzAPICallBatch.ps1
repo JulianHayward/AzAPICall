@@ -173,9 +173,21 @@ function AzAPICallBatch {
         $isGraphReadOnlyPost = [bool]($itemMethod -eq 'POST' -and $fields['body'] -and $readOnlyPostKind -eq 'GraphAction')
         $isArmReadOnlyPost = [bool]($itemMethod -eq 'POST' -and $readOnlyPostKind -eq 'ARMAction')
         if ($fields['body'] -and ($isResourceGraph -or $isGraphReadOnlyPost -or $isArmReadOnlyPost)) {
-            #a body that can travel in an envelope is embedded as is, so it must be JSON (other bodies go to AzAPICall unchanged)
-            try { $null = [string]$fields['body'] | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
-            catch { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
+            #a body that can travel in an envelope is embedded as is, so it must be strict JSON (RFC 8259: no comments, no single
+            #quotes, not empty or whitespace only, which ConvertFrom-Json would accept); other bodies go to AzAPICall unchanged
+            $bodyIsJson = $false
+            $bodyText = ([string]$fields['body']).Trim()
+            if ($bodyText) {
+                try {
+                    $jsonDocument = [System.Text.Json.JsonDocument]::Parse($bodyText)
+                    $jsonDocument.Dispose()
+                    $bodyIsJson = $true
+                }
+                catch {
+                    $bodyIsJson = $false
+                }
+            }
+            if (-not $bodyIsJson) { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
         }
         if ($itemMethod -ne 'GET' -and -not $isResourceGraph -and -not $isGraphReadOnlyPost -and -not $isArmReadOnlyPost) {
             debugAzAPICallBatch -debugMessage "[$id] $itemMethod is sent once with AzAPICall (only GET, Azure Resource Graph queries and read-only actions travel in envelopes)"
@@ -418,6 +430,12 @@ function AzAPICallBatch {
         $pages = $null
         if (-not (invokeAzAPICallForItem -workItem $workItem -singleCall $singleCall -callInfo $callInfo -output ([ref]$pages))) { return }
         setFromCallInfo -workItem $workItem -callInfo $callInfo
+        if ($callInfo.Outcome -eq 'Returned') {
+            #a value returned by the error handler replaces the result, as in a single call (all its elements, not only the first)
+            $results[$workItem.Id].Result = $pages
+            setFinal -workItem $workItem -outcome 'Returned'
+            return
+        }
         foreach ($page in @($pages)) {
             if ($null -eq $page) { continue }
             if ($page.PSObject.Properties['StatusCode'] -and $page.PSObject.Properties['Content']) {
@@ -427,9 +445,9 @@ function AzAPICallBatch {
                 $null = azAPICallAddResponseToCollection -listenOn $workItem.ListenOn -collection $workItem.Collection -content $pageContent -rawResponse $page -isResourceGraph $workItem.IsResourceGraph
             }
             else {
-                #a value returned by the error handler replaces the result, as in a single call
+                #a 2xx answer that is not JSON: AzAPICall returns its content as is (Success), and so does a single call
                 $results[$workItem.Id].Result = $page
-                setFinal -workItem $workItem -outcome 'Returned'
+                setFinal -workItem $workItem -outcome $callInfo.Outcome
                 return
             }
         }
@@ -815,7 +833,8 @@ function AzAPICallBatch {
         $waitedSeconds = 0.0
         $firstWait = 2.0
         $retryAfterNumber = 0.0
-        if ([double]::TryParse([string]$retryAfter, [ref]$retryAfterNumber) -and $retryAfterNumber -ge 0) { $firstWait = [Math]::Min(2.0, $retryAfterNumber) }
+        #culture independent ('0.5' is half a second also where the decimal separator is a comma); only finite values count
+        if ([double]::TryParse([string]$retryAfter, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$retryAfterNumber) -and [double]::IsFinite($retryAfterNumber) -and $retryAfterNumber -ge 0) { $firstWait = [Math]::Min(2.0, $retryAfterNumber) }
         if ($firstWait -gt 0) { Start-Sleep -Milliseconds ([int]($firstWait * 1000)); $waitedSeconds += $firstWait }
         $pollWaits = @(1, 2, 3)
         $pollCount = 0

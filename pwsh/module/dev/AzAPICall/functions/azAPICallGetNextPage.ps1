@@ -24,13 +24,14 @@ function azAPICallGetNextPage {
         $storageResponseXML
     )
 
+    #ARM sometimes writes the default port into the link (https://management.azure.com:443/...): remove it from the host part
+    #only (never from the path or query), before the link is compared with the current uri
+    $removeDefaultPort = { param([string]$link) $link -replace '^(https://[^/?#:]+):443(?=[/?#]|$)', '$1' }
+    $currentUri = & $removeDefaultPort $uri
+
     if (-not [string]::IsNullOrWhiteSpace($content.nextLink)) {
-        $nextUri = $content.nextLink
-        $isDuplicate = ($uri -eq $nextUri)
-        if ($nextUri -match ':443') {
-            $nextUri = $nextUri.replace(':443', '')
-        }
-        return @{ kind = 'nextLink'; uri = $nextUri; isDuplicate = $isDuplicate; debugMessage = "nextLink: $nextUri" }
+        $nextUri = & $removeDefaultPort $content.nextLink
+        return @{ kind = 'nextLink'; uri = $nextUri; isDuplicate = ($currentUri -eq $nextUri); debugMessage = "nextLink: $nextUri" }
     }
 
     if ($content.'$skipToken' -and $isResourceGraph) {
@@ -62,13 +63,13 @@ function azAPICallGetNextPage {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($content.'@oData.nextLink')) {
-        $nextUri = $content.'@odata.nextLink'
-        return @{ kind = 'odataNextLink'; uri = $nextUri; isDuplicate = ($uri -eq $nextUri); debugMessage = "@oData.nextLink: $nextUri" }
+        $nextUri = & $removeDefaultPort $content.'@odata.nextLink'
+        return @{ kind = 'odataNextLink'; uri = $nextUri; isDuplicate = ($currentUri -eq $nextUri); debugMessage = "@oData.nextLink: $nextUri" }
     }
 
     if ($content.properties.nextLink) {
-        $nextUri = $content.properties.nextLink
-        return @{ kind = 'propertiesNextLink'; uri = $nextUri; isDuplicate = ($uri -eq $nextUri); debugMessage = "nextLink: $nextUri" }
+        $nextUri = & $removeDefaultPort $content.properties.nextLink
+        return @{ kind = 'propertiesNextLink'; uri = $nextUri; isDuplicate = ($currentUri -eq $nextUri); debugMessage = "nextLink: $nextUri" }
     }
 
     if ($storageResponseXML.EnumerationResults.NextMarker -is [string] -and $storageResponseXML.EnumerationResults.NextMarker) {

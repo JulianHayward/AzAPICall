@@ -21,11 +21,15 @@ jobs:
     if: github.repository == 'JulianHayward/AzAPICall'
     name: Scorecard analysis
     runs-on: ubuntu-latest
+    # a job-level block replaces the workflow-level 'read-all': list everything the job reads
     permissions:
       # Needed to upload the results to code-scanning dashboard.
       security-events: write
       # Needed to publish results and get a badge (see publish_results below).
       id-token: write
+      # for actions/checkout and for the checks that read the repository and its workflow runs
+      contents: read
+      actions: read
 
     steps:
       - name: "Checkout code"

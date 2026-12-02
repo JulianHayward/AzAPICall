@@ -15,17 +15,21 @@ function azAPICallGetTargetEndpoint {
     #host and port only: without a path, the text up to the third slash also holds the query or fragment, which must not
     #decide the endpoint (and so which token is sent), for example 'https://example.org?x=.metrics.monitor.azure.com'
     $uriSplitted[2] = ($uriSplitted[2] -split '[?#]', 2)[0]
-    if ($AzAPICallConfiguration['azAPIEndpointUrls'].Storage.where({ [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($_))" })) {
+    #the default port written out (ARM uses https://management.azure.com:443/... in some links) is the same host;
+    #any other port stays part of the host, which no endpoint matches
+    if ($uriSplitted[2] -match '^[^@]+:443$') { $uriSplitted[2] = $uriSplitted[2].Substring(0, $uriSplitted[2].Length - 4) }
+    if ($AzAPICallConfiguration['azAPIEndpointUrls'].Storage.where({ -not [string]::IsNullOrWhiteSpace($_) -and [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($_))" })) {
         return 'Storage'
     }
-    if ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest))") {
+    #an empty suffix would match every host (-like '*'): without a configured suffix, the endpoint is never matched
+    if (-not [string]::IsNullOrWhiteSpace($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest) -and [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest))") {
         return 'MonitorIngest'
     }
     #defined for some clouds only (setAzureEnvironment); without the key, the host is unknown
-    if ($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics -and $uriSplitted[2] -like "*$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics)") {
+    if (-not [string]::IsNullOrWhiteSpace($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics) -and $uriSplitted[2] -like "*$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics)") {
         return 'MonitorMetrics'
     }
-    if ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].Kusto))") {
+    if (-not [string]::IsNullOrWhiteSpace($AzAPICallConfiguration['azAPIEndpointUrls'].Kusto) -and [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].Kusto))") {
         return 'Kusto'
     }
     if (($AzApiCallConfiguration['azAPIEndpoints']).($uriSplitted[2])) {

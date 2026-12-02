@@ -28,7 +28,7 @@
             else {
                 Logging -preventWriteOutput $true -logMessage "  Cannot read '$($Endpoint)' endpoint from current context (`$AzApiCallConfiguration.checkContext.Environment.$($EnvironmentKey))"
                 Logging -preventWriteOutput $true -logMessage "  Please check current context (Subscription criteria: quotaId notLike 'AAD*'; state = enabled); Install latest Az.Accounts version"
-                Logging -preventWriteOutput $true -logMessage ($checkContext | Format-List | Out-String)
+                Logging -preventWriteOutput $true -logMessage "  Current context:$(($AzAPICallConfiguration['checkContext'] | Format-List | Out-String).TrimEnd())"
                 throw 'Error - check the last console output for details'
             }
         }
@@ -85,10 +85,17 @@
         AzureUSGovernment = 'https://monitor.azure.us'
         AzureChinaCloud   = 'https://monitor.azure.cn'
     }
-    $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest = ".ingest.$($ingestMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name) -replace 'https://')"
-    Logging -preventWriteOutput $true -logMessage "  Set endpoint: 'MonitorIngest'; endpoint url: '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest)'"
-    $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth = $ingestMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)
-    Logging -preventWriteOutput $true -logMessage "  Auth endpoint for 'MonitorIngest': '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth)'"
+    #defined only for the clouds above: elsewhere the key is missing (an incomplete suffix such as '.ingest.' would match
+    #hosts that are not Monitor ingestion endpoints, and there is no token audience)
+    if ($ingestMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)) {
+        $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest = ".ingest.$($ingestMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name) -replace 'https://')"
+        Logging -preventWriteOutput $true -logMessage "  Set endpoint: 'MonitorIngest'; endpoint url: '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest)'"
+        $AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth = $ingestMonitorAuthUrls.($AzApiCallConfiguration['checkContext'].Environment.Name)
+        Logging -preventWriteOutput $true -logMessage "  Auth endpoint for 'MonitorIngest': '$($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngestAuth)'"
+    }
+    else {
+        Logging -preventWriteOutput $true -logMessage "  Endpoint 'MonitorIngest' (Logs Ingestion API) is not defined for environment '$($AzApiCallConfiguration['checkContext'].Environment.Name)'"
+    }
     #MonitorMetrics (Azure Monitor metrics batch API, metrics:getBatch) https://learn.microsoft.com/azure/azure-monitor/metrics/migrate-to-batch-api
     #AzureCloud only: the hosts and token audiences of other clouds are not documented. Where it is not defined, the key
     #azAPIEndpointUrls.MonitorMetrics is missing (callers can check it and fall back to the per-resource ARM metrics call)

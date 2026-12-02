@@ -96,8 +96,7 @@
         Logging -preventWriteOutput $true -logMessage "  Azure cloud environment: $($AzAPICallConfiguration['htParameters'].azureCloudEnvironment)"
     }
     catch {
-        $_
-        Logging -preventWriteOutput $true -logMessage '  Get Az context failed' -logMessageWriteMethod 'Error'
+        Logging -preventWriteOutput $true -logMessage "  Get Az context failed: $($_)" -logMessageWriteMethod 'Error'
         throw 'Error - check the last console output for details'
     }
 
@@ -206,7 +205,7 @@
     }
 
     if (-not $AzAPICallConfiguration['checkContext'].Subscription -and $SkipAzContextSubscriptionValidation -eq $false) {
-        $AzAPICallConfiguration['checkContext'] | Format-List | Out-String
+        Logging -preventWriteOutput $true -logMessage "  Current context:$(($AzAPICallConfiguration['checkContext'] | Format-List | Out-String).TrimEnd())"
         Logging -preventWriteOutput $true -logMessage '  Check Az context failed: Az context is not set to any Subscription'
         Logging -preventWriteOutput $true -logMessage "  Set Az context to a subscription by running: Set-AzContext -subscription 'subscriptionId' (run Get-AzSubscription to get the list of available Subscriptions). When done re-run the script"
         Logging -preventWriteOutput $true -logMessage '  OR'
