@@ -1,7 +1,7 @@
 ﻿function initAzAPICall {
 
     [CmdletBinding()]
-    Param
+    param
     (
         [Parameter()]
         [bool]
@@ -98,12 +98,12 @@
     catch {
         $_
         Logging -preventWriteOutput $true -logMessage '  Get Az context failed' -logMessageWriteMethod 'Error'
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
 
     if (-not $AzAPICallConfiguration['checkContext']) {
         Logging -preventWriteOutput $true -logMessage '  Get Az context failed: No context found. Please connect to Azure (run: Connect-AzAccount -tenantId <tenantId>) and re-run the script' -logMessageWriteMethod 'Error'
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
     Logging -preventWriteOutput $true -logMessage '  Get Az context succeeded' -logMessageForegroundColor 'Green'
 
@@ -150,7 +150,7 @@
             }
             catch {
                 Logging -preventWriteOutput $true -logMessage $_
-                Throw 'Error - check the last console output for details'
+                throw 'Error - check the last console output for details'
             }
             if ($newAzContextSet) {
                 Logging -preventWriteOutput $true -logMessage "  New Az context: Tenant:'$($AzAPICallConfiguration['checkContext'].Tenant.Id)' Subscription:'$($AzAPICallConfiguration['checkContext'].Subscription.Name) ($($AzAPICallConfiguration['checkContext'].Subscription.Id))'"
@@ -188,7 +188,7 @@
             }
             catch {
                 Logging -preventWriteOutput $true -logMessage $_
-                Throw 'Error - check the last console output for details'
+                throw 'Error - check the last console output for details'
             }
             if ($newAzContextSet) {
                 Logging -preventWriteOutput $true -logMessage "  New Az context: Tenant:'$($AzAPICallConfiguration['checkContext'].Tenant.Id)' Subscription:'$($AzAPICallConfiguration['checkContext'].Subscription.Name) ($($AzAPICallConfiguration['checkContext'].Subscription.Id))'"
@@ -213,7 +213,7 @@
         Logging -preventWriteOutput $true -logMessage "  Use parameter -SubscriptionId4AzContext - e.g. initAzAPICall -SubscriptionId4AzContext 'subscriptionId'"
         Logging -preventWriteOutput $true -logMessage '  OR'
         Logging -preventWriteOutput $true -logMessage '  Use parameter -SkipAzContextSubscriptionValidation - e.g. initAzAPICall -SkipAzContextSubscriptionValidation $true'
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
     else {
         Logging -preventWriteOutput $true -logMessage "   Az context Tenant: '$($AzAPICallConfiguration['checkContext'].Tenant.Id)'" -logMessageForegroundColor 'Yellow'

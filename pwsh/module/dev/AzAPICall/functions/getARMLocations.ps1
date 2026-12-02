@@ -1,5 +1,5 @@
 function getARMLocations {
-    [CmdletBinding()]Param(
+    [CmdletBinding()]param(
         [Parameter(Mandatory)]
         [object]
         $AzAPICallConfiguration
@@ -25,12 +25,12 @@ function getARMLocations {
             }
             else {
                 Logging -logMessage '   Could not find any physical ARM locations'
-                Throw 'Error - check the last console output for details'
+                throw 'Error - check the last console output for details'
             }
         }
         else {
             Logging -logMessage "   Get ARM locations failed (locations count: '$($getARMLocations.Count)')"
-            Throw 'Error - check the last console output for details'
+            throw 'Error - check the last console output for details'
         }
     }
     else {

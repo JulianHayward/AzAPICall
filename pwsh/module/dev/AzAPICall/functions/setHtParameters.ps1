@@ -1,6 +1,6 @@
 ﻿function setHtParameters {
     [CmdletBinding()]
-    Param
+    param
     (
         [Parameter(Mandatory)]
         [string]

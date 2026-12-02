@@ -733,7 +733,7 @@ function AzAPICall {
                             if ($nextPage.isDuplicate) {
                                 Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - Storage NextMarker repeats the current marker - the listing cannot be completed - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
                                 if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
-                                    setCallInfo -outcome 'Failed' -reason "Storage NextMarker repeats the current marker - the listing cannot be completed"
+                                    setCallInfo -outcome 'Failed' -reason 'Storage NextMarker repeats the current marker - the listing cannot be completed'
                                     break
                                 }
                                 else {
@@ -811,6 +811,7 @@ function AzAPICall {
     if ($null -ne $internalCallInfo -and -not $internalCallInfo.Outcome) { $internalCallInfo.Outcome = 'Success' }
     azAPICallUnroll -collection $apiCallResultsCollection
 }
+
 function azAPICallAddResponseToCollection {
     #adds one successful response to the result collection according to listenOn (all modes except StatusCode,
     #which returns immediately in the caller); returns a short debug message
@@ -2982,6 +2983,7 @@ function AzAPICallErrorHandler {
 
 }
 $script:funcAzAPICallErrorHandler = $function:AzAPICallErrorHandler.ToString()
+
 function azAPICallThrottle {
     #shared throttle cool-down per quota scope ($AzAPICallConfiguration['throttleState']: scope -> UTC ticks)
     #-setSeconds >= 0 publishes 'not before now + setSeconds' (the later time wins)
@@ -3317,8 +3319,9 @@ function createBearerToken {
         throw "targetEndPoint: '$targetEndPoint' unknown"
     }
 }
+
 function getARMLocations {
-    [CmdletBinding()]Param(
+    [CmdletBinding()]param(
         [Parameter(Mandatory)]
         [object]
         $AzAPICallConfiguration
@@ -3344,12 +3347,12 @@ function getARMLocations {
             }
             else {
                 Logging -logMessage '   Could not find any physical ARM locations'
-                Throw 'Error - check the last console output for details'
+                throw 'Error - check the last console output for details'
             }
         }
         else {
             Logging -logMessage "   Get ARM locations failed (locations count: '$($getARMLocations.Count)')"
-            Throw 'Error - check the last console output for details'
+            throw 'Error - check the last console output for details'
         }
     }
     else {
@@ -3357,6 +3360,7 @@ function getARMLocations {
         $AzApiCallConfiguration['htParameters'].ARMLocations = @()
     }
 }
+
 function getAzAPICallFunctions {
     $functions = @{
         funcAZAPICall         = $function:AzAPICall.ToString()
@@ -3395,6 +3399,7 @@ function getAzAPICallInternalFunctions {
 function getAzAPICallRuleSet {
     return $function:AzAPICallErrorHandler.ToString()
 }
+
 function getAzAPICallVersion { return '2.1.0' }
 
 function getJWTDetails {
@@ -3460,10 +3465,11 @@ function getJWTDetails {
 
     return $decodedToken
 }
+
 function initAzAPICall {
 
     [CmdletBinding()]
-    Param
+    param
     (
         [Parameter()]
         [bool]
@@ -3560,12 +3566,12 @@ function initAzAPICall {
     catch {
         $_
         Logging -preventWriteOutput $true -logMessage '  Get Az context failed' -logMessageWriteMethod 'Error'
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
 
     if (-not $AzAPICallConfiguration['checkContext']) {
         Logging -preventWriteOutput $true -logMessage '  Get Az context failed: No context found. Please connect to Azure (run: Connect-AzAccount -tenantId <tenantId>) and re-run the script' -logMessageWriteMethod 'Error'
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
     Logging -preventWriteOutput $true -logMessage '  Get Az context succeeded' -logMessageForegroundColor 'Green'
 
@@ -3612,7 +3618,7 @@ function initAzAPICall {
             }
             catch {
                 Logging -preventWriteOutput $true -logMessage $_
-                Throw 'Error - check the last console output for details'
+                throw 'Error - check the last console output for details'
             }
             if ($newAzContextSet) {
                 Logging -preventWriteOutput $true -logMessage "  New Az context: Tenant:'$($AzAPICallConfiguration['checkContext'].Tenant.Id)' Subscription:'$($AzAPICallConfiguration['checkContext'].Subscription.Name) ($($AzAPICallConfiguration['checkContext'].Subscription.Id))'"
@@ -3650,7 +3656,7 @@ function initAzAPICall {
             }
             catch {
                 Logging -preventWriteOutput $true -logMessage $_
-                Throw 'Error - check the last console output for details'
+                throw 'Error - check the last console output for details'
             }
             if ($newAzContextSet) {
                 Logging -preventWriteOutput $true -logMessage "  New Az context: Tenant:'$($AzAPICallConfiguration['checkContext'].Tenant.Id)' Subscription:'$($AzAPICallConfiguration['checkContext'].Subscription.Name) ($($AzAPICallConfiguration['checkContext'].Subscription.Id))'"
@@ -3675,7 +3681,7 @@ function initAzAPICall {
         Logging -preventWriteOutput $true -logMessage "  Use parameter -SubscriptionId4AzContext - e.g. initAzAPICall -SubscriptionId4AzContext 'subscriptionId'"
         Logging -preventWriteOutput $true -logMessage '  OR'
         Logging -preventWriteOutput $true -logMessage '  Use parameter -SkipAzContextSubscriptionValidation - e.g. initAzAPICall -SkipAzContextSubscriptionValidation $true'
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
     else {
         Logging -preventWriteOutput $true -logMessage "   Az context Tenant: '$($AzAPICallConfiguration['checkContext'].Tenant.Id)'" -logMessageForegroundColor 'Yellow'
@@ -3706,6 +3712,7 @@ function initAzAPICall {
 
     return $AzAPICallConfiguration
 }
+
 function Logging {
     param (
         [Parameter(Mandatory)]
@@ -3746,6 +3753,7 @@ function Logging {
         default { Write-Host $logMessage -ForegroundColor $logMessageForegroundColor }
     }
 }
+
 function setAzureEnvironment {
     param(
         [Parameter(Mandatory)]
@@ -3886,9 +3894,10 @@ function setAzureEnvironment {
     Logging -preventWriteOutput $true -logMessage '  Set environment endPoint url mapping succeeded' -logMessageForegroundColor 'Green'
     return $AzApiCallConfiguration
 }
+
 function setHtParameters {
     [CmdletBinding()]
-    Param
+    param
     (
         [Parameter(Mandatory)]
         [string]
@@ -3992,6 +4001,7 @@ function setHtParameters {
     return $htParameters
     #EndRegion Test-HashtableParameter
 }
+
 function testAzModules {
     $testCommands = @('Get-AzContext')
     $azModules = @('Az.Accounts')
@@ -4000,7 +4010,7 @@ function testAzModules {
     foreach ($testCommand in $testCommands) {
         if (-not (Get-Command $testCommand -ErrorAction Ignore)) {
             Logging -preventWriteOutput $true -logMessage "  AzModule test failed: cmdlet '$testCommand' not available - install module(s): '$($azModules -join ', ')'" -logMessageForegroundColor 'Red'
-            Throw 'Error - check the last console output for details'
+            throw 'Error - check the last console output for details'
         }
         else {
             Logging -preventWriteOutput $true -logMessage "  Az PS module supporting cmdlet '$testCommand' installed"
@@ -4022,8 +4032,9 @@ function testAzModules {
         }
     }
 }
+
 function testSubscription {
-    [CmdletBinding()]Param(
+    [CmdletBinding()]param(
         [Parameter(Mandatory)]
         [guid]
         $SubscriptionId4Test,
@@ -4048,13 +4059,14 @@ function testSubscription {
         }
         Logging -logMessage "   Subscription check - SubscriptionId: '$SubscriptionId4Test' - please define another Subscription (Subscription criteria: quotaId notLike 'AAD*'; state==enabled)"
         Logging -logMessage "   Use parameter: -SubscriptionId4AzContext (e.g. -SubscriptionId4AzContext '66f7c01a-ca6c-4ec2-a80b-34cc2dbda7d7')"
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
     else {
         $AzApiCallConfiguration['htParameters'].subscriptionQuotaId = $testSubscription.subscriptionPolicies.quotaId
         Logging -logMessage "   Subscription check succeeded - quotaId: '$($testSubscription.subscriptionPolicies.quotaId)'; state: $($testSubscription.state)" -logMessageForegroundColor 'Green'
     }
 }
+
 function testUserType {
     param(
         [Parameter(Mandatory)]
@@ -4076,3 +4088,4 @@ function testUserType {
     }
     return $userType
 }
+

@@ -1,6 +1,6 @@
 # https://github.com/JulianHayward/AzAPICall
 
-Param
+param
 (
     [Parameter()]
     [switch]
@@ -63,7 +63,7 @@ if (-not $NoPsParallelization) {
             Write-Host "  PS check $psVersionCheckResult : $($psVersionCheck)"
             Write-Host "  PS Edition: $($PSVersionTable.PSEdition); PS Version: $($PSVersionTable.PSVersion)"
             Write-Host "  Parallelization requires Powershell 'Core' version '$($requiredPSVersion)' or higher"
-            Throw 'Error - check the last console output for details'
+            throw 'Error - check the last console output for details'
         }
     }
     testPowerShellVersion
@@ -379,7 +379,7 @@ if (-not $DevMode) {
         Write-Host 'returned members arrayList:' $arrayGroupMembers.Count
 
         Write-Host 'API call statistics:'
-    ($azAPICallConf['arrayAPICallTracking'].Duration | Measure-Object -Average -Maximum -Minimum)
+        ($azAPICallConf['arrayAPICallTracking'].Duration | Measure-Object -Average -Maximum -Minimum)
     }
     else {
         $htAzureAdGroupDetails = @{}
@@ -424,7 +424,7 @@ if (-not $DevMode) {
         Write-Host 'returned members arrayList:' $arrayGroupMembers.Count
 
         Write-Host 'API call statistics:'
-    ($azAPICallConf['arrayAPICallTracking'].Duration | Measure-Object -Average -Maximum -Minimum)
+        ($azAPICallConf['arrayAPICallTracking'].Duration | Measure-Object -Average -Maximum -Minimum)
     }
     #endregion MicrosoftGraphGroupMemberList
 
@@ -522,14 +522,14 @@ if (-not $DevMode) {
         Write-Host 'returned resources arrayList:' $arrayAzureResources.Count
 
         Write-Host 'API call statistics:'
-    ($azAPICallConf['arrayAPICallTracking'].Duration | Measure-Object -Average -Maximum -Minimum)
+        ($azAPICallConf['arrayAPICallTracking'].Duration | Measure-Object -Average -Maximum -Minimum)
     }
     else {
         $htAzureResources = @{}
         $arrayAzureResources = [System.Collections.ArrayList]@()
         $startTime = Get-Date
 
-    ($subscriptions.where( { $_.state -eq 'enabled' -and $_.subscriptionPolicies.quotaId -notlike 'AAD*' } ))[0..($subsToProcess - 1)] | ForEach-Object {
+        ($subscriptions.where( { $_.state -eq 'enabled' -and $_.subscriptionPolicies.quotaId -notlike 'AAD*' } ))[0..($subsToProcess - 1)] | ForEach-Object {
             $subscription = $_
 
             # https://docs.microsoft.com/en-us/rest/api/resources/resources/list
@@ -567,7 +567,7 @@ if (-not $DevMode) {
         Write-Host 'returned resources arrayList:' $arrayAzureResources.Count
 
         Write-Host 'API call statistics:'
-    ($azAPICallConf['arrayAPICallTracking'].Duration | Measure-Object -Average -Maximum -Minimum)
+        ($azAPICallConf['arrayAPICallTracking'].Duration | Measure-Object -Average -Maximum -Minimum)
     }
     #endregion MicrosoftResourceManagerResources
     #endregion Main

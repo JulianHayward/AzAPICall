@@ -7,15 +7,15 @@
 $ErrorActionPreference = 'Stop'
 $settings = './.github/linters/.powershell-psscriptanalyzer.psd1'
 $accepted = @{
-    'PSAvoidInvokingEmptyMembers|pwsh/module/dev/AzAPICall/functions/getARMLocations.ps1'          = 1
-    'PSAvoidInvokingEmptyMembers|pwsh/module/dev/AzAPICall/functions/setAzureEnvironment.ps1'      = 5
-    'PSAvoidUsingEmptyCatchBlock|pwsh/AzAPICallExample.ps1'                                        = 2
-    'PSReviewUnusedParameter|pwsh/module/dev/AzAPICall/functions/AzAPICall.ps1'                    = 1
-    'PSUseBOMForUnicodeEncodedFile|pwsh/AzAPICallExample.ps1'                                      = 1
-    'PSUseBOMForUnicodeEncodedFile|pwsh/module/dev/AzAPICall/functions/AzAPICallRuleSet.ps1'       = 1
-    'PSUseBOMForUnicodeEncodedFile|pwsh/module/dev/AzAPICall/functions/getARMLocations.ps1'        = 1
-    'PSUseDeclaredVarsMoreThanAssignments|pwsh/AzAPICallExample.ps1'                               = 1
-    'PSUseDeclaredVarsMoreThanAssignments|pwsh/module/dev/AzAPICall/functions/AzAPICall.ps1'       = 2
+    'PSAvoidInvokingEmptyMembers|pwsh/module/dev/AzAPICall/functions/getARMLocations.ps1'     = 1
+    'PSAvoidInvokingEmptyMembers|pwsh/module/dev/AzAPICall/functions/setAzureEnvironment.ps1' = 5
+    'PSAvoidUsingEmptyCatchBlock|pwsh/AzAPICallExample.ps1'                                   = 2
+    'PSReviewUnusedParameter|pwsh/module/dev/AzAPICall/functions/AzAPICall.ps1'               = 1
+    'PSUseBOMForUnicodeEncodedFile|pwsh/AzAPICallExample.ps1'                                 = 1
+    'PSUseBOMForUnicodeEncodedFile|pwsh/module/dev/AzAPICall/functions/AzAPICallRuleSet.ps1'  = 1
+    'PSUseBOMForUnicodeEncodedFile|pwsh/module/dev/AzAPICall/functions/getARMLocations.ps1'   = 1
+    'PSUseDeclaredVarsMoreThanAssignments|pwsh/AzAPICallExample.ps1'                          = 1
+    'PSUseDeclaredVarsMoreThanAssignments|pwsh/module/dev/AzAPICall/functions/AzAPICall.ps1'  = 2
 }
 
 $root = (Get-Location).Path

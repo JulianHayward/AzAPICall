@@ -733,7 +733,7 @@ function AzAPICall {
                             if ($nextPage.isDuplicate) {
                                 Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - Storage NextMarker repeats the current marker - the listing cannot be completed - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
                                 if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
-                                    setCallInfo -outcome 'Failed' -reason "Storage NextMarker repeats the current marker - the listing cannot be completed"
+                                    setCallInfo -outcome 'Failed' -reason 'Storage NextMarker repeats the current marker - the listing cannot be completed'
                                     break
                                 }
                                 else {

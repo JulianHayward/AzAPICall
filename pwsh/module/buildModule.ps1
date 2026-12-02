@@ -20,7 +20,7 @@ if ($beta) {
         if ($latestAzAPICallBetaVersionInGallery -eq $latestAzAPICallVersionInDev) {
             Write-Host "Version conflict (Gallery/Dev):  $latestAzAPICallBetaVersionInGallery = $latestAzAPICallVersionInDev"
             Write-Host 'For testing use switch parameter -test'
-            Throw 'Please use switch parameter -test, update AzAPICallBeta version or import the new module'
+            throw 'Please use switch parameter -test, update AzAPICallBeta version or import the new module'
         }
     }
 
@@ -71,7 +71,7 @@ if ($beta) {
     }
     catch {
         Write-Host ' building AzAPICallVersion.ps1 failed'
-        Throw
+        throw
     }
 
     #the combined file is written once (one Add-Content per function file let a scanner lock the file between two writes)
@@ -86,7 +86,7 @@ if ($beta) {
     }
     catch {
         Write-Host ' Copy AzAPICallBeta.psd1 failed'
-        Throw
+        throw
     }
 
     try {
@@ -94,7 +94,7 @@ if ($beta) {
     }
     catch {
         Write-Host ' Copy AzAPICallBeta.psm1 failed'
-        Throw
+        throw
     }
 
     try {
@@ -102,7 +102,7 @@ if ($beta) {
     }
     catch {
         Write-Host ' Compress-Archive of build\AzAPICallBeta failed'
-        Throw
+        throw
     }
 
     Write-Host "Building one file containing all functions done (module version: $latestAzAPICallVersionInDev)"
@@ -167,7 +167,7 @@ else {
     }
     catch {
         Write-Host ' building AzAPICallVersion.ps1 failed'
-        Throw
+        throw
     }
 
     #the combined file is written once (one Add-Content per function file let a scanner lock the file between two writes)
@@ -182,7 +182,7 @@ else {
     }
     catch {
         Write-Host ' Copy AzAPICall.psd1 failed'
-        Throw
+        throw
     }
 
     try {
@@ -190,7 +190,7 @@ else {
     }
     catch {
         Write-Host ' Copy AzAPICall.psm1 failed'
-        Throw
+        throw
     }
 
     try {
@@ -198,7 +198,7 @@ else {
     }
     catch {
         Write-Host ' Compress-Archive of build\AzAPICall failed'
-        Throw
+        throw
     }
 
     Write-Host "Building one file containing all functions done (module version: $latestAzAPICallVersionInDev)"

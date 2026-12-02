@@ -1,5 +1,5 @@
 function testSubscription {
-    [CmdletBinding()]Param(
+    [CmdletBinding()]param(
         [Parameter(Mandatory)]
         [guid]
         $SubscriptionId4Test,
@@ -24,7 +24,7 @@ function testSubscription {
         }
         Logging -logMessage "   Subscription check - SubscriptionId: '$SubscriptionId4Test' - please define another Subscription (Subscription criteria: quotaId notLike 'AAD*'; state==enabled)"
         Logging -logMessage "   Use parameter: -SubscriptionId4AzContext (e.g. -SubscriptionId4AzContext '66f7c01a-ca6c-4ec2-a80b-34cc2dbda7d7')"
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
     else {
         $AzApiCallConfiguration['htParameters'].subscriptionQuotaId = $testSubscription.subscriptionPolicies.quotaId

@@ -6,7 +6,7 @@
     foreach ($testCommand in $testCommands) {
         if (-not (Get-Command $testCommand -ErrorAction Ignore)) {
             Logging -preventWriteOutput $true -logMessage "  AzModule test failed: cmdlet '$testCommand' not available - install module(s): '$($azModules -join ', ')'" -logMessageForegroundColor 'Red'
-            Throw 'Error - check the last console output for details'
+            throw 'Error - check the last console output for details'
         }
         else {
             Logging -preventWriteOutput $true -logMessage "  Az PS module supporting cmdlet '$testCommand' installed"
