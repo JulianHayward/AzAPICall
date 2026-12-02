@@ -19,8 +19,7 @@
 			},
 			"extensions": [
 				"ms-vscode.powershell",
-				"github.vscode-github-actions",
-				"yzhang.markdown-all-in-one"
+				"github.vscode-github-actions"
 			]
 		}
 	},
