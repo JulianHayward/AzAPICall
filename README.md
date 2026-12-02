@@ -484,6 +484,8 @@ Your contribution is welcome.
 
 See the [contribution guide](CONTRIBUTING.md) for the development layout, how stable and beta builds work, validation steps, and pull-request guidance.
 
+Found a bug? Please open an issue; the template asks for what helps. A suspected security vulnerability (for example a token sent to the wrong host) should be reported privately instead: see the [security policy](SECURITY.md).
+
 Thanks to the awesome contributors:
 
 - Brooks Vaugn
