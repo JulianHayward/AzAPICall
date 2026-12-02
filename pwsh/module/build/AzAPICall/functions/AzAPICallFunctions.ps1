@@ -811,7 +811,6 @@ function AzAPICall {
     if ($null -ne $internalCallInfo -and -not $internalCallInfo.Outcome) { $internalCallInfo.Outcome = 'Success' }
     azAPICallUnroll -collection $apiCallResultsCollection
 }
-
 function azAPICallAddResponseToCollection {
     #adds one successful response to the result collection according to listenOn (all modes except StatusCode,
     #which returns immediately in the caller); returns a short debug message
@@ -870,7 +869,6 @@ function azAPICallAddResponseToCollection {
     }
     return 'listenOn=Default(Value) value not exists; return empty array'
 }
-
 function AzAPICallBatch {
     <#
     .SYNOPSIS
@@ -1870,7 +1868,6 @@ function AzAPICallBatch {
 
     return $results
 }
-
 function azAPICallGetNextPage {
     #detects how a successful response continues; the caller handles duplicates (restart) and follows the result
     #returns @{ kind; uri; body; skipToken; isDuplicate; debugMessage }
@@ -1960,7 +1957,6 @@ function azAPICallGetNextPage {
 
     return @{ kind = 'none'; uri = $null; isDuplicate = $false; debugMessage = 'NextLink/skipToken/NextMarker: none' }
 }
-
 function azAPICallGetReadOnlyPostKind {
     #kind of a POST that only reads, so that sending it again is safe; $null for any other uri:
     #  'ResourceGraph'  Azure Resource Graph query
@@ -2004,7 +2000,6 @@ function azAPICallGetReadOnlyPostKind {
     }
     return $null
 }
-
 function azAPICallGetRetryAfterSeconds {
     #returns the wait the server asks for in whole seconds (at least 1), or $null when the response carries none
     #sources: Retry-After (seconds or HTTP-date), Cost Management '*-retry-after' headers (largest wins),
@@ -2047,7 +2042,6 @@ function azAPICallGetRetryAfterSeconds {
     if ($candidates.Count -eq 0) { return $null }
     return [int][Math]::Max(1, [Math]::Ceiling(($candidates | Measure-Object -Maximum).Maximum))
 }
-
 function azAPICallGetTargetEndpoint {
     #target endpoint of a uri (Storage, MonitorIngest, MonitorMetrics, Kusto, ARM or a regional ARM endpoint, MicrosoftGraph, ...);
     #throws for a host that is not a known endpoint. Used by AzAPICall per attempt and by AzAPICallBatch to validate requests.
@@ -2097,7 +2091,6 @@ function azAPICallGetTargetEndpoint {
     Logging -preventWriteOutput $true -logMessage "!ab981d8f Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
     throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
 }
-
 function azAPICallGetThrottleScope {
     #quota scope of a request: requests on the same scope share a throttle cool-down
     #ARM is metered per subscription and per read/write/delete; Resource Graph per user; Microsoft Graph per workload
@@ -2143,7 +2136,6 @@ function azAPICallGetThrottleScope {
     if ($TargetEndpoint -eq 'Kusto') { return "Kusto:$TargetCluster" }
     return "$($TargetEndpoint):$($uriObject.Host)"
 }
-
 function AzAPICallErrorHandler {
     #Logging -preventWriteOutput $true -logMessage ' * BuiltIn RuleSet'
 
@@ -2983,7 +2975,6 @@ function AzAPICallErrorHandler {
 
 }
 $script:funcAzAPICallErrorHandler = $function:AzAPICallErrorHandler.ToString()
-
 function azAPICallThrottle {
     #shared throttle cool-down per quota scope ($AzAPICallConfiguration['throttleState']: scope -> UTC ticks)
     #-setSeconds >= 0 publishes 'not before now + setSeconds' (the later time wins)
@@ -3023,7 +3014,6 @@ function azAPICallThrottle {
     if ($waitMilliseconds -lt 0) { return 0 }
     return $waitMilliseconds
 }
-
 function azAPICallUnroll {
     #output contract of AzAPICall in one place: an empty collection emits nothing ($null when assigned),
     #one element emits that element, more elements emit each element (Object[] when assigned)
@@ -3037,12 +3027,10 @@ function azAPICallUnroll {
 
     return [PSCustomObject]$collection
 }
-
 function azAPICallUtcNowTicks {
     #the only place AzAPICall reads the clock for throttle cool-downs (tests substitute a fake clock)
     return [DateTime]::UtcNow.Ticks
 }
-
 function createBearerToken {
 
     param (
@@ -3319,7 +3307,6 @@ function createBearerToken {
         throw "targetEndPoint: '$targetEndPoint' unknown"
     }
 }
-
 function getARMLocations {
     [CmdletBinding()]param(
         [Parameter(Mandatory)]
@@ -3360,7 +3347,6 @@ function getARMLocations {
         $AzApiCallConfiguration['htParameters'].ARMLocations = @()
     }
 }
-
 function getAzAPICallFunctions {
     $functions = @{
         funcAZAPICall         = $function:AzAPICall.ToString()
@@ -3374,7 +3360,6 @@ function getAzAPICallFunctions {
     }
     return $functions
 }
-
 function getAzAPICallInternalFunctions {
     #texts of the internal helper functions; initAzAPICall stores them in the configuration so that runspaces which
     #only define the AzAPICall function text (see getAzAPICallFunctions) can materialise them on demand
@@ -3395,13 +3380,10 @@ function getAzAPICallInternalFunctions {
     }
     return $internalFunctions
 }
-
 function getAzAPICallRuleSet {
     return $function:AzAPICallErrorHandler.ToString()
 }
-
 function getAzAPICallVersion { return '2.1.0' }
-
 function getJWTDetails {
     <#
     .SYNOPSIS
@@ -3465,7 +3447,6 @@ function getJWTDetails {
 
     return $decodedToken
 }
-
 function initAzAPICall {
 
     [CmdletBinding()]
@@ -3712,7 +3693,6 @@ function initAzAPICall {
 
     return $AzAPICallConfiguration
 }
-
 function Logging {
     param (
         [Parameter(Mandatory)]
@@ -3753,7 +3733,6 @@ function Logging {
         default { Write-Host $logMessage -ForegroundColor $logMessageForegroundColor }
     }
 }
-
 function setAzureEnvironment {
     param(
         [Parameter(Mandatory)]
@@ -3894,7 +3873,6 @@ function setAzureEnvironment {
     Logging -preventWriteOutput $true -logMessage '  Set environment endPoint url mapping succeeded' -logMessageForegroundColor 'Green'
     return $AzApiCallConfiguration
 }
-
 function setHtParameters {
     [CmdletBinding()]
     param
@@ -4001,7 +3979,6 @@ function setHtParameters {
     return $htParameters
     #EndRegion Test-HashtableParameter
 }
-
 function testAzModules {
     $testCommands = @('Get-AzContext')
     $azModules = @('Az.Accounts')
@@ -4032,7 +4009,6 @@ function testAzModules {
         }
     }
 }
-
 function testSubscription {
     [CmdletBinding()]param(
         [Parameter(Mandatory)]
@@ -4066,7 +4042,6 @@ function testSubscription {
         Logging -logMessage "   Subscription check succeeded - quotaId: '$($testSubscription.subscriptionPolicies.quotaId)'; state: $($testSubscription.state)" -logMessageForegroundColor 'Green'
     }
 }
-
 function testUserType {
     param(
         [Parameter(Mandatory)]
@@ -4088,4 +4063,3 @@ function testUserType {
     }
     return $userType
 }
-

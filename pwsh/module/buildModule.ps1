@@ -77,7 +77,8 @@ if ($beta) {
     #the combined file is written once (one Add-Content per function file let a scanner lock the file between two writes)
     $combinedFunctions = (Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
             Write-Host ' processing:' $PSItem.Name
-            (Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose) + [Environment]::NewLine
+            #each file ends with exactly one line break, whether or not it has a final newline
+            (Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose).TrimEnd([char[]]"`r`n") + [Environment]::NewLine
         }) -join ''
     Set-Content -Path .\pwsh\module\build\AzAPICallBeta\functions\AzAPICallFunctions.ps1 -Value $combinedFunctions -NoNewline -Verbose
 
@@ -173,7 +174,8 @@ else {
     #the combined file is written once (one Add-Content per function file let a scanner lock the file between two writes)
     $combinedFunctions = (Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
             Write-Host ' processing:' $PSItem.Name
-            (Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose) + [Environment]::NewLine
+            #each file ends with exactly one line break, whether or not it has a final newline
+            (Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose).TrimEnd([char[]]"`r`n") + [Environment]::NewLine
         }) -join ''
     Set-Content -Path .\pwsh\module\build\AzAPICall\functions\AzAPICallFunctions.ps1 -Value $combinedFunctions -NoNewline -Verbose
 
