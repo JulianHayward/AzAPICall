@@ -106,7 +106,9 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - the envelopes of `AzAPICallBatch`
 
   A write is not retried, because it could run twice if sent again (for example a Logs Ingestion `POST`). Errors without a body, or with a body that is not JSON, are retried as before, for any method.
-- **429 and 529 with a body that is not JSON are throttling:** such an answer (for example a gateway's HTML page) took the unexpected-error path, with short waits, `Retry-After` ignored, and the call ending after 7 requests. It is now handled by the throttle rule like a 429 or 529 with a JSON body, in `AzAPICall` and for batch items.
+- **429 and 529 are always throttling, whatever the body says.** Both cases below are now handled by the throttle rule, in `AzAPICall` and for batch items: `Retry-After` is honoured, the wait is shared on the quota, and the throttle budget applies.
+  - **A body that is not JSON** (for example a gateway's HTML page) took the unexpected-error path, with short waits, `Retry-After` ignored, and the call ending after 7 requests.
+  - **A body code that means a transient server error** (for example Microsoft Graph answering 429 with `UnknownError`; also `ServiceUnavailable`, `InternalServerError` and the like) was retried as a 5xx error. The wait was not shared with other requests on the same quota, and the throttle budget did not apply.
 - **The endpoint is taken from the host only:** for a URI without a path, the text after the host (query or fragment) could decide the endpoint, and so which token was sent. Storage, Monitor ingestion and Kusto, and the new `MonitorMetrics`, now match only the host and port.
 - **Errors of `Getting Resource Properties*` tasks get the normal handling:** a rule for this task name (used by AzGovViz) returned `ResourceOrResourcegroupNotFound` for `ResourceGroupNotFound` and `ResourceNotFound`. It also kept every other error away from the rules after it:
   - a 429 was not waited for
