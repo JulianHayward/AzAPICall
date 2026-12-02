@@ -59,7 +59,7 @@ It is a major version because the error handler (RuleSet) contract changed and s
   - `listenOn Headers` and `Raw`
   - Microsoft Graph raw content such as `.../photo/$value`, which `$batch` would return base64-encoded
   - a request that is the only one of its envelope type in a round; the next page of an Azure Resource Graph query is the exception and stays in an envelope
-- **Requests:** `id` must be a unique string, because the result is indexed by it. A body must be JSON only when the request can travel in an envelope.
+- **Requests:** `id` must be a unique string, because the result is indexed by it. A body must be strict JSON (RFC 8259: no comments, no single quotes) only when the request can travel in an envelope.
 - **Envelope requests have their own task name** (`AzAPICallBatch envelope: ...`). Error rules keyed on the caller's `-currentTask` (for example `Getting Resource Properties*`) therefore do not apply to the envelope itself.
 - **Per request, the same behaviour as `AzAPICall`:** output shape, paging (next pages of several lists travel together), error rules, `Retry-After`, shared waits per quota, retry budgets, token refresh, `skipOnErrorCode`, `listenOn StatusCode` and `unhandledErrorAction`.
   - With `Stop` (default), the first unhandled error throws.
@@ -107,7 +107,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - the `POST`s that only read: Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions, and `metrics:getBatch`
   - the envelopes of `AzAPICallBatch`
 
-  Such a write is not retried, because it could run twice if sent again (for example a Logs Ingestion `POST`). Unchanged from 1.4.2: errors without a body, errors with a body that is not JSON, and 5xx answers whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`) are retried for any method, writes included.
+  Such a write is not retried, because it could run twice if sent again (for example a Logs Ingestion `POST`). Unchanged from 1.4.2: errors without a body, errors with a body that is not JSON, errors with a JSON body that has no code and no message (for example `{}`), and 5xx answers whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`) are retried for any method, writes included.
 - **429 and 529 are throttling, whatever the body says** (only an authorization or token error code in the body, such as `AuthorizationFailed`, takes its own rule). The cases below are now handled by the throttle rule, in `AzAPICall` and for batch items: `Retry-After` is honoured, the wait is shared on the quota, and the throttle budget applies.
   - **A body that is not JSON** (for example a gateway's HTML page) took the unexpected-error path, with short waits, `Retry-After` ignored, and the call ending after 7 requests.
   - **A body code that means a transient server error** (for example Microsoft Graph answering 429 with `UnknownError`; also `ServiceUnavailable`, `InternalServerError` and the like) was retried as a 5xx error. The wait was not shared with other requests on the same quota, and the throttle budget did not apply.
@@ -131,15 +131,15 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 - **OIDC token exchange uses POST (backlog finding 1):** the GitHub Actions and Azure DevOps fallback sent the token request as GET.
 - **No stale state between attempts:** status, error body and exception are reset for each attempt. A 401 followed by a 503 with an empty body no longer triggers a second token refresh.
 - Removes a leftover `Write-Host` that printed the error body of `OperationNotAllowed` throttling responses.
-- **Smaller fixes** (all also in 1.4.2):
-  - A request answered "The offer MS-AZR-0110P is not supported" was retried for ever; it now ends after 15 tries, per `unhandledErrorAction`.
+- **Smaller fixes** (all also in 1.4.2, except where noted):
+  - A request answered "The offer MS-AZR-0110P is not supported" was retried for ever; it now ends after 16 requests, per `unhandledErrorAction`.
   - A repeated `nextLink` written with the default port (`https://management.azure.com:443/...`) was not recognised as repeated, and `:443` was also removed from the path and query; it is now removed from the host part only, before the comparison. A URI or link with `:443` after a known host is accepted (ARM writes it in some links).
   - `-listenOn StatusCode` returned `0` for a request that got no HTTP response (for example a TLS or connection error); such a request is now retried and then ends per `unhandledErrorAction`.
   - With OIDC (GitHub Actions, Azure DevOps), a Kusto token from the fallback token request was stored under the wrong key and not found for the cluster.
   - With `initAzAPICall -WriteMethod Output`, the log lines of the subscription and ARM location checks became part of the returned configuration.
   - An endpoint suffix that is missing from the configuration matched every host; for clouds without a Logs Ingestion endpoint, `MonitorIngest` is no longer set to the incomplete suffix `.ingest.`.
   - An Azure Resource Graph answer in table format (`resultFormat` `table`) or without `data` ended `-listenOn Content` with an exception.
-  - Storage answers that end the call (`AuthorizationPermissionDenied`, `AuthorizationPermissionMismatch`, `AuthorizationFailure`, `ResourceUnavailable`, token refresh budget exhausted) were missing from `arrayAPICallTracking`.
+  - Storage answers that end the call (`AuthorizationPermissionDenied`, `AuthorizationPermissionMismatch`, `AuthorizationFailure`, `ResourceUnavailable`, and the token refresh budget of 2.x exhausted) were missing from `arrayAPICallTracking`.
   - `-consistencyLevel` replaced the request headers, so a regional ARM or Kusto request was sent without its token.
   - A Kusto URI with a query right after the host (`https://<cluster>?...`) requested a token for the wrong audience.
   - `HEAD` answered 404 waited 7 seconds before it ended.

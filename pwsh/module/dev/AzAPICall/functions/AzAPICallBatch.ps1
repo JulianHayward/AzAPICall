@@ -160,6 +160,9 @@ function AzAPICallBatch {
         if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$id'" }
         $parsedUri = $null
         if ([string]$fields['uri'] -notlike 'https://*' -or -not [uri]::TryCreate([string]$fields['uri'], [System.UriKind]::Absolute, [ref]$parsedUri)) { throw "Error - AzAPICallBatch: request '$id' needs a valid absolute https uri (got: '$($fields['uri'])')" }
+        #the default port written out is the same uri: removed from the host part, as AzAPICall does (envelope routing,
+        #read-only checks and error rules compare uris as text); $fields is a copy, the caller's request is unchanged
+        $fields['uri'] = ([string]$fields['uri']) -replace '^(https://[^/?#:@]+):443(?=[/?#]|$)', '$1'
         #a host AzAPICall does not know would make AzAPICall throw later, after other requests (also writes) ran
         try { $null = azAPICallGetTargetEndpoint -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration }
         catch { throw "Error - AzAPICallBatch: request '$id' - $($_.Exception.Message)" }
@@ -179,7 +182,10 @@ function AzAPICallBatch {
             $bodyText = ([string]$fields['body']).Trim()
             if ($bodyText) {
                 try {
-                    $jsonDocument = [System.Text.Json.JsonDocument]::Parse($bodyText)
+                    #the nesting depth ConvertFrom-Json accepts (the default of JsonDocument is 64)
+                    $jsonDocumentOptions = [System.Text.Json.JsonDocumentOptions]::new()
+                    $jsonDocumentOptions.MaxDepth = 1024
+                    $jsonDocument = [System.Text.Json.JsonDocument]::Parse($bodyText, $jsonDocumentOptions)
                     $jsonDocument.Dispose()
                     $bodyIsJson = $true
                 }
@@ -430,8 +436,9 @@ function AzAPICallBatch {
         $pages = $null
         if (-not (invokeAzAPICallForItem -workItem $workItem -singleCall $singleCall -callInfo $callInfo -output ([ref]$pages))) { return }
         setFromCallInfo -workItem $workItem -callInfo $callInfo
-        if ($callInfo.Outcome -eq 'Returned') {
-            #a value returned by the error handler replaces the result, as in a single call (all its elements, not only the first)
+        if ($callInfo.Outcome -eq 'Returned' -and -not $callInfo.ReturnedCollection) {
+            #a value returned by the error handler replaces the result, as in a single call (all its elements, not only the first);
+            #returnCollection hands back the pages collected so far, which are added below like any other pages
             $results[$workItem.Id].Result = $pages
             setFinal -workItem $workItem -outcome 'Returned'
             return
