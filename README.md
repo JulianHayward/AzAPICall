@@ -4,6 +4,10 @@
 
 AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer tokens, handling common API errors, and following supported pagination formats.
 
+What changed since 1.4.2: [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2.1.0.md) (throttling: `Retry-After`, shared waits, retry budgets; `AzAPICallBatch`; Azure Monitor metrics batch API; fixes; breaking for custom RuleSets and multi-page Storage listings).
+
+2.1.0 is published first as the prerelease `2.1.0-preview1` on the PowerShell Gallery. Install it with `Install-Module -Name AzAPICall -AllowPrerelease`; without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
+
 ## Table of contents
 
 - [AzAPICall](#azapicall)
@@ -15,12 +19,15 @@ AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer t
       - [Example for Microsoft Graph](#example-for-microsoft-graph)
       - [Example for Azure Resource Manager](#example-for-azure-resource-manager)
   - [Public functions](#public-functions)
+  - [AzAPICallBatch](#azapicallbatch)
+    - [AzAPICallBatch examples](#azapicallbatch-examples)
   - [Supported endpoints](#supported-endpoints)
   - [General Parameters](#general-parameters)
   - [AzAPICall Parameters](#azapicall-parameters)
   - [Good to know](#good-to-know)
     - [Page sizes and pagination](#page-sizes-and-pagination)
     - [Partial results on errors](#partial-results-on-errors)
+    - [Throttling and retries](#throttling-and-retries)
     - [AzAPICall Tracking](#azapicall-tracking)
   - [Runtime environment](#runtime-environment)
     - [Azure DevOps](#azure-devops)
@@ -34,7 +41,8 @@ AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer t
 ### Get & Set AzAPICall PowerShell module
 
 ```POWERSHELL
-Install-Module -Name AzAPICall
+#2.1.0 is a prerelease for now (2.1.0-preview1); without -AllowPrerelease, Install-Module installs 1.4.2
+Install-Module -Name AzAPICall -AllowPrerelease
 #Import-Module -Name AzAPICall
 ```
 
@@ -97,6 +105,7 @@ AzAPICall -uri "$($azAPICallConf['azAPIEndpointUrls'].ARM)/subscriptions/$($subs
 - initAzAPICall
 
 - AzAPICall
+- [AzAPICallBatch](#azapicallbatch)
 - getAzAPICallFunctions
 - getAzAPICallRuleSet
 - createBearerToken
@@ -109,6 +118,133 @@ createBearerToken -AzAPICallConfiguration $azapicallconf -targetEndPoint 'Storag
 Write-Host 'here is the token:' $azAPICallConf['htBearerAccessToken'].Storage
 ```
 
+## AzAPICallBatch
+
+`AzAPICallBatch` (since 2.1.0) runs many requests in one call. Microsoft Graph GET requests are sent in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20. For every request you get what `AzAPICall` would return for it.
+
+```POWERSHELL
+$graph = $azAPICallConf['azAPIEndpointUrls'].MicrosoftGraph
+$requests = @(
+    @{ id = 'users'; uri = "$graph/v1.0/users?`$top=999&`$select=id,displayName" }
+    @{ id = 'groupCount'; uri = "$graph/v1.0/groups/`$count"; listenOn = 'Content'; consistencyLevel = 'eventual' }
+    foreach ($groupId in $groupIds) {
+        @{ id = $groupId; uri = "$graph/v1.0/groups/$groupId/transitiveMembers?`$select=id"; unhandledErrorAction = 'Continue' }
+    }
+)
+$results = AzAPICallBatch -requests $requests -AzAPICallConfiguration $azAPICallConf -currentTask 'Graph inventory'
+$results['users'].Result          # same as: AzAPICall -uri "$graph/v1.0/users?`$top=999&`$select=id,displayName" ...
+$results['groupCount'].Result
+```
+
+**Requests** are hashtables (or objects) with `id` and `uri` (absolute), plus any of `method`, `body`, `listenOn`, `consistencyLevel`, `noPaging`, `validateAccess`, `skipOnErrorCode`, `currentTask`, `unhandledErrorAction`, `caller` and `saResourceGroupName`, with the same meaning as for `AzAPICall`. All requests are validated before anything is sent:
+
+- `id` must be a unique **string**, because the result is indexed by it (`$results['1']`). A number is rejected: `$results[1]` on an ordered dictionary would select by position.
+- `uri` must be a valid absolute `https://` URI; a URI that cannot be parsed (for example an empty host) is rejected.
+- A `body` must be strict JSON (RFC 8259: no comments, no single quotes, not empty) when the request can travel in an envelope (the read-only actions and Azure Resource Graph queries below). Other bodies are passed to `AzAPICall` unchanged.
+
+**Routes:**
+
+| Request | Route |
+| --- | --- |
+| Microsoft Graph `v1.0` or `beta`, `GET`, `listenOn` `Value`, `Content`, `ContentProperties` or `StatusCode` | `$batch` envelopes (one API version per envelope) |
+| Microsoft Graph read-only actions: `POST` with a body to `.../getByIds`, `.../getMemberGroups`, `.../getMemberObjects`, `.../checkMemberGroups` or `.../checkMemberObjects` (also with the `microsoft.graph.` prefix; `listenOn` as above) | `$batch` envelopes |
+| Azure Resource Manager `GET` on the global host (`listenOn` as above), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
+| Azure Resource Graph queries (`POST` with a body to `{ARM}/providers/Microsoft.ResourceGraph/...`, for example `/resources`), **only with `-enableARMBatch`** | ARM `/batch` envelopes |
+| ARM read-only actions on the global host, **only with `-enableARMBatch`**: `POST` to `.../providers/Microsoft.PolicyInsights/policyStates/latest/summarize` (any scope), `/providers/Microsoft.Management/getEntities`, `/providers/Microsoft.Management/serviceGroups/{id}/listAncestors`, `/providers/Microsoft.Carbon/carbonEmissionReports` | ARM `/batch` envelopes |
+| Everything else: other endpoints, `Headers`, `Raw`, Microsoft Graph raw content (a `$value` segment, for example `.../photo/$value`; `$batch` would return it base64-encoded), and **every other `POST`, `PUT`, `PATCH` and `DELETE`** | `AzAPICall`, one request at a time |
+
+Microsoft Graph raw content is recognised by the `$value` segment only. Stream properties that are read without it (for example `applications/{id}/logo` or the images of organizational branding) would travel in `$batch` and come back base64-encoded; send such requests with `AzAPICall`.
+
+A request that is the only one of its envelope type in a round (Microsoft Graph `v1.0`, Microsoft Graph `beta`, or ARM) is also sent with `AzAPICall`. This includes the last pages of a long list: when other lists have finished, its remaining pages are fetched by `AzAPICall`'s normal paging. Exception: the next page of an Azure Resource Graph query stays in an envelope, also when it is alone, because `AzAPICall` would restart a query whose skip token repeats from its first page.
+
+**Writes are never batched.** Only reads go into envelopes, because a failed envelope's requests are sent again one by one, and a write could then run twice. A request that changes something (for example creating a user, adding a group member, or a policy assignment `PUT`) is sent exactly once with `AzAPICall`, with its usual retries, and shows `Via` `Single`. You can mix writes and reads in one `AzAPICallBatch` call; the order in which requests run is not guaranteed, so send writes that depend on each other in separate calls.
+
+**Result:** an ordered dictionary, keyed by `id` in input order. Each entry has:
+
+| Property | Meaning |
+| --- | --- |
+| `Result` | What `AzAPICall` returns for this request. |
+| `Outcome` | `Success`; `Returned` (the error handler returned a value, for example `Request_ResourceNotFound`); `Skipped` (`skipOnErrorCode`); `Failed` (unhandled error under `Continue`/`ContinueQuiet`, or a retry budget ran out). The same for requests sent with `AzAPICall` (`Via` `Single`). |
+| `StatusCode`, `Error` | Last HTTP status of the request; error details (`StatusCode`, `Code`, `Message`, `Body`) when the last answer was not a success (2xx) or the request did not succeed. `Error` is empty when the request succeeded with a 2xx answer, also after earlier failed attempts; it is filled when the request ended `Returned`, `Skipped` or `Failed`, also after a 2xx answer (for example an answer that could not be parsed). With `listenOn StatusCode`, a 404 gives `Outcome` `Success`, `Result` 404, and `Error` with the server's error answer. |
+| `Pages`, `Tries`, `Via` | Pages in `Result` (pages discarded by a restart are not counted), attempts (envelope attempts plus `AzAPICall` attempts), and `GraphBatch`, `ARMBatch` or `Single` (the route of the last attempt; `Single` when `AzAPICall` fetched the remaining pages). |
+
+**Errors and retries** work per request as in `AzAPICall`: the same error rules, `Retry-After`, shared waits per quota and retry budgets (see [Throttling and retries](#throttling-and-retries)). With `-unhandledErrorAction Stop` (default), the first unhandled error throws and ends the call. Use `Continue` or `ContinueQuiet` (per call or per request) to get partial results and check `Outcome` and `Error`. If a whole envelope fails, its requests are sent one by one with `AzAPICall`; with `-noFallback` they end as unhandled errors instead (`Failed` under `Continue`/`ContinueQuiet`; with `Stop`, the first one throws). Under `Continue`/`ContinueQuiet`, an exception inside `AzAPICall` (for example a next link that keeps repeating) also ends only its own request as `Failed`; requests to an unknown host are rejected during validation, before anything is sent.
+
+**ARM batching (`-enableARMBatch`, opt-in):** Azure Resource Manager has a `/batch` endpoint that the Azure portal uses but that is **not a documented API**, so it is off by default:
+
+- Only `GET` requests, Azure Resource Graph queries and the read-only actions listed above, to the global ARM host (for example `https://management.azure.com`), are batched. Regional hosts are sent with `AzAPICall`, because one such URL makes ARM reject the whole envelope. Cost Management `query` is a read too, but is not batched: its strict quota sets the pace, so envelopes would not save time.
+- `-maxBatchSize` (default 20) can be raised up to 500 for ARM. Above 20, ARM answers asynchronously; AzAPICallBatch polls the result, but this is usually slower than several envelopes of 20.
+- If ARM envelopes fail twice in a row, ARM batching is switched off for the session (`$azAPICallConf['batchState']`, shared by all runspaces using the configuration) and ARM requests are sent with `AzAPICall`, also the ARM requests of the running call that were not sent yet.
+- Each request still counts against the ARM limits of its subscription; a throttled subscription only delays its own requests.
+- Azure Resource Graph queries are paced for the per-user quota (by default 15 queries per 5 seconds): at most `$azAPICallConf['batchState'].ARGQueriesPerRound` (15) per round, and when the quota is used up, AzAPICallBatch waits for its reset. Batching saves HTTP calls here, but not time: the quota sets the pace.
+
+**Limits:** batching saves HTTP round trips, not quota: Microsoft Graph and ARM count every request inside an envelope. When you run `AzAPICallBatch` in `ForEach-Object -Parallel`, lower `-ThrottleLimit` accordingly: each runspace sends up to 20 requests per envelope.
+
+**When batching pays off:** with many small reads, for example per-object Microsoft Graph requests. Measured: 6,150 per-object Graph requests (owners, app role assignments, `getMemberGroups` and others for 1,230 service principals) took 77 to 127 seconds as one `AzAPICall` each in 25 to 100 runspaces, and 13 to 15 seconds with `AzAPICallBatch` in 10 runspaces of 300 requests each (308 HTTP calls). With few requests, or with long paged lists, single calls in parallel runspaces can be faster: the envelopes of a round are sent one after another, and each waits for its slowest request. Split large inputs over a few runspaces, one `AzAPICallBatch` call each.
+
+**Tracking:** each envelope is one record in `$azAPICallConf['arrayAPICallTracking']`, with a `CurrentTask` that starts with `AzAPICallBatch envelope:` (the envelope request has its own task name, so error rules that match a caller's task name apply to the caller's requests, not to the envelope). Each request inside an envelope adds a record to `$azAPICallConf['arrayAPICallTrackingBatchItems']`, with the same properties plus `BatchItemId`, `BatchRound`, `BatchUri` and `Via`.
+
+### AzAPICallBatch examples
+
+**Per-object Microsoft Graph reads, with results checked per request.** `getMemberGroups` is a read-only `POST` and travels in the envelopes too. With `ContinueQuiet`, an error ends only its own request:
+
+```POWERSHELL
+$graph = $azAPICallConf['azAPIEndpointUrls'].MicrosoftGraph
+$requests = foreach ($spId in $servicePrincipalIds) {
+    @{ id = "owners:$spId"; uri = "$graph/v1.0/servicePrincipals/$spId/owners?`$select=id,displayName" }
+    @{ id = "memberOf:$spId"; uri = "$graph/v1.0/servicePrincipals/$spId/getMemberGroups"; method = 'POST'; body = '{"securityEnabledOnly":false}' }
+}
+$results = AzAPICallBatch -requests @($requests) -AzAPICallConfiguration $azAPICallConf -unhandledErrorAction ContinueQuiet -currentTask 'Service principal details'
+
+foreach ($entry in $results.GetEnumerator()) {
+    $item = $entry.Value
+    switch ($item.Outcome) {
+        'Success' { <# $item.Result is what AzAPICall returns: the owners, or the group ids #> }
+        'Returned' { <# an error rule returned a value, for example 'Request_ResourceNotFound' for a deleted object; $item.Result holds it #> }
+        'Failed' { Write-Warning "$($entry.Key): $($item.StatusCode) $($item.Error.Code) $($item.Error.Message)" }
+    }
+}
+```
+
+**Azure Resource Manager, Azure Resource Graph and Policy summaries in ARM envelopes** (opt-in with `-enableARMBatch`). Resource Graph rows are returned with `listenOn = 'Content'`, as with `AzAPICall`; every page of the query is fetched:
+
+```POWERSHELL
+$arm = $azAPICallConf['azAPIEndpointUrls'].ARM
+$query = @{ query = "resources | where type =~ 'microsoft.compute/virtualmachines' | project id, name, location"; options = @{ '$top' = 1000 } } | ConvertTo-Json -Depth 5 -Compress
+$requests = @(
+    foreach ($subscriptionId in $subscriptionIds) {
+        @{ id = "resourceGroups:$subscriptionId"; uri = "$arm/subscriptions/$subscriptionId/resourcegroups?api-version=2021-04-01" }
+        @{ id = "policy:$subscriptionId"; uri = "$arm/subscriptions/$subscriptionId/providers/Microsoft.PolicyInsights/policyStates/latest/summarize?api-version=2019-10-01"; method = 'POST' }
+    }
+    @{ id = 'virtualMachines'; uri = "$arm/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01"; method = 'POST'; body = $query; listenOn = 'Content' }
+)
+$results = AzAPICallBatch -requests $requests -AzAPICallConfiguration $azAPICallConf -enableARMBatch -currentTask 'ARM inventory'
+$results['virtualMachines'].Result                 # all rows
+$results.Values | Group-Object Via -NoElement      # how the requests were sent: ARMBatch or Single
+```
+
+**Large inputs in parallel runspaces.** Split the input into chunks and send one `AzAPICallBatch` call per runspace. All runspaces share the configuration, so they share tokens and throttle waits:
+
+```POWERSHELL
+$chunkSize = 300
+$chunks = for ($i = 0; $i -lt $servicePrincipalIds.Count; $i += $chunkSize) {
+    , @($servicePrincipalIds[$i..([Math]::Min($i + $chunkSize, $servicePrincipalIds.Count) - 1)])
+}
+$partialResults = $chunks | ForEach-Object -Parallel {
+    Import-Module AzAPICall
+    $graph = ($using:azAPICallConf)['azAPIEndpointUrls'].MicrosoftGraph
+    $requests = foreach ($spId in $_) {
+        @{ id = "appRoleAssignments:$spId"; uri = "$graph/v1.0/servicePrincipals/$spId/appRoleAssignments" }
+    }
+    AzAPICallBatch -requests @($requests) -AzAPICallConfiguration $using:azAPICallConf -unhandledErrorAction ContinueQuiet
+} -ThrottleLimit 10
+
+$results = [ordered]@{}   # keyed by id; the order follows the runspaces, not the input
+foreach ($partial in $partialResults) {
+    foreach ($entry in $partial.GetEnumerator()) { $results[$entry.Key] = $entry.Value }
+}
+```
+
 ## Supported endpoints
 
 | Endpoint                                                                                                                 | Endpoint URL (AzureCloud)                                                                                    | Variable                                                                                                    |
@@ -118,17 +254,19 @@ Write-Host 'here is the token:' $azAPICallConf['htBearerAccessToken'].Storage
 | [Azure Key Vault](https://docs.microsoft.com/en-us/rest/api/keyvault/)                                                   | `https://vault.azure.net`                                                                                    | `$azAPICallConf['azAPIEndpointUrls'].KeyVault`                                                              |
 | [Log Analytics](https://docs.microsoft.com/en-us/rest/api/loganalytics/)                                                 | `https://api.loganalytics.io/v1`                                                                             | `$azAPICallConf['azAPIEndpointUrls'].LogAnalytics`                                                          |
 | [Storage (blob)](https://learn.microsoft.com/en-us/rest/api/storageservices/)                                            | `https://<storageAccountName>.blob.core.windows.net` / `https://<storageAccountName>.blob.storage.azure.net` | https://_storageAccountName_.blob.core.windows.net /  https://_storageAccountName_.blob.storage.azure.net   |
-| [Monitor (ingest)](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/logs-ingestion-api-overview#rest-api-call) | `https://<dce-endpoint>.ingest.monitor.azure.com` | Suffix: `$azAPICallConf['azAPIEndpointUrls'].MonitorIngest` |
+| [Monitor (ingest)](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/logs-ingestion-api-overview#rest-api-call) | `https://<dce-endpoint>.ingest.monitor.azure.com` | Suffix: `$azAPICallConf['azAPIEndpointUrls'].MonitorIngest` (AzureCloud, AzureUSGovernment, AzureChinaCloud; missing in other clouds) |
+| [Monitor (metrics batch)](https://learn.microsoft.com/rest/api/monitor/metrics-batch/batch) | `https://<region>.metrics.monitor.azure.com` (AzureCloud only) | Suffix: `$azAPICallConf['azAPIEndpointUrls'].MonitorMetrics` (missing in other clouds) |
 | [Kusto (Azure Data Explorer)](https://learn.microsoft.com/en-us/kusto/api/rest/) | `https://<cluster>.<region>.kusto.windows.net` | Suffix: `$azAPICallConf['azAPIEndpointUrls'].Kusto`; use the full cluster URL for requests. |
 
-**Endpoint capabilities and limitations (1.4.2):**
+**Endpoint capabilities and limitations:**
 
 - **Key Vault:** The table's `https://vault.azure.net` value is the authentication audience, not a vault-specific request URL. Data-plane requests use `https://<vault-name>.vault.azure.net/...`. The current module does not recognize those vault-specific hosts, so Key Vault data-plane routing is not currently supported despite the configured audience.
-- **Storage:** Use `-listenOn Content` for XML response text or `-listenOn Raw` for the web response. The default `Value` mode does not extract Storage XML entries. XML listing responses containing `NextMarker` are currently logged but not followed; only the first page is returned. Callers must handle continuation explicitly.
-- **Kusto (Azure Data Explorer):** Requests to `https://<cluster>.<region>.kusto.windows.net/...` are recognized. The module derives the token audience from the cluster URL. When calling `createBearerToken` directly, supply `-targetEndPoint Kusto -TargetCluster 'https://<cluster>.<region>.kusto.windows.net'`. Host matching is currently hardcoded to `.kusto.windows.net`; other cloud suffixes are not supported automatically. The generic authentication-error refresh path also currently omits the required cluster argument.
+- **Storage:** Use `-listenOn Content` for XML response text or `-listenOn Raw` for the web response. The default `Value` mode does not extract Storage XML entries. XML listings are paged with `NextMarker` (2.1.0 and later): AzAPICall follows the marker until it is empty, and `-listenOn Content` then returns one XML string per page (an array when there is more than one page). Pass `-noPaging` to get the first page only, for example when your own code follows `NextMarker`.
+- **Kusto (Azure Data Explorer):** Requests to `https://<cluster>.<region>.kusto.windows.net/...` are recognized. The module derives the token audience from the cluster URL. When calling `createBearerToken` directly, supply `-targetEndPoint Kusto -TargetCluster 'https://<cluster>.<region>.kusto.windows.net'`. Host matching is currently hardcoded to `.kusto.windows.net`; other cloud suffixes are not supported automatically.
 - **Monitor ingestion:** Use the full ingestion endpoint supplied by Azure, with the configured `.MonitorIngest` suffix for the current cloud. Endpoint configuration does not imply that every service supports the same pagination or response format.
+- **Monitor metrics batch (`metrics:getBatch`, 2.1.0 and later):** `POST https://<region>.metrics.monitor.azure.com/subscriptions/<id>/metrics:getBatch?...` with a body `{"resourceids":[...]}` (up to 50 resources of one subscription, region and resource type). The token audience is `https://metrics.monitor.azure.com`. Use `-listenOn Content`: the answer has a top-level `values` array, which the default `Value` mode does not return. There is no paging. HTTP 529 is retried as throttling. Defined for AzureCloud only, because the hosts of other clouds are not documented; elsewhere `$azAPICallConf['azAPIEndpointUrls'].MonitorMetrics` is missing, so check it before you use the endpoint.
 
-To add an endpoint, review [setAzureEnvironment.ps1](pwsh/module/dev/AzAPICall/functions/setAzureEnvironment.ps1) and the host matching in [AzAPICall.ps1](pwsh/module/dev/AzAPICall/functions/AzAPICall.ps1).
+To add an endpoint, review [setAzureEnvironment.ps1](pwsh/module/dev/AzAPICall/functions/setAzureEnvironment.ps1), the host matching in [azAPICallGetTargetEndpoint.ps1](pwsh/module/dev/AzAPICall/functions/azAPICallGetTargetEndpoint.ps1) and, for an audience that is not the endpoint URL, [createBearerToken.ps1](pwsh/module/dev/AzAPICall/functions/createBearerToken.ps1).
 
 ## General Parameters
 
@@ -144,6 +282,7 @@ Example: [Initialize AzAPICall](#initialize-azapicall)
 | WriteMethod                         | `string` | Write method. Debug, Error, Host, Information, Output, Progress, Verbose, Warning (default: host)                                                                                                                                                                                                                                                                                                                            |          |
 | DebugWriteMethod                    | `string` | Write method in case of wanted or enforced debug. Debug, Error, Host, Information, Output, Progress, Verbose, Warning (default: host)                                                                                                                                                                                                                                                                                        |          |
 | AzAPICallCustomRuleSet              | `object` | wip                                                                                                                                                                                                                                                                                                                                                                                                                          |          |
+| GitHubRepository | `string` | Repository named in the "Please report at ..." messages of unhandled errors; tools that use AzAPICall set their own (default: `aka.ms/AzAPICall`) | |
 | SkipAzContextSubscriptionValidation |  `bool`  | Only use in case you do not have any valid (quotaId != AAD_* & state != disabled) subscriptions in your tenant OR you do not have any permissions on Azure Resources (Management Groups, Subscriptions, Resource Groups, Resources) and but want to connect non-ARM API endpoints such as Microsoft Graph etc. (Per default a subscription is expected to be present in the Az context, if not then AzAPICall will throw..). |          |
 
 ## AzAPICall Parameters
@@ -165,13 +304,14 @@ Example: `AzAPICall -uri "https://management.azure.com/subscriptions?api-version
 | noPaging | `switch` | Use `-noPaging` to disable automatic continuation and return only the first response page. Page size and limits are API-specific; AzAPICall does not impose a universal `$top` range. See [Page sizes and pagination](#page-sizes-and-pagination). | default is off |
 | validateAccess         | `switch`  | Use this parameter if you only want to validate that the requester has permissions to the enpoint, if authorization is denied AzAPICall returns 'failed'. (Using `-validateAccess` will set `noPaging` to `true`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |                                                         |
 | skipOnErrorCode        | `int32[]` | In some cases _(e.g. trying to add a user to a group were the user is already a member of)_ the API responde with an http status code 400. This is an expected error. To not throw an error and exit the script, you can use this parameter and set an expected error status code like `400`. You can also pass multiple errorcodes e.g. `-skipOnErrorCode 400,409`                                                                                                                                                                                                                                                                                                                    |                                                         |
+| saResourceGroupName | `string` | Storage only: the resource group of the storage account; named in the log when Storage denies access (`AuthorizationPermissionDenied`, `AuthorizationPermissionMismatch`) | |
 | unhandledErrorAction | `string` | For unhandled errors in the standard handler, `Stop` throws. `Continue` logs diagnostic details, stops the current request loop, and returns already collected results. `ContinueQuiet` does the same without the parameter dump. The caller can continue, but results may be partial; later pages are not fetched. See [Partial results on errors](#partial-results-on-errors). | default is `Stop`, options: `Continue`, `ContinueQuiet` |
 
 ## Good to know
 
 ### Page sizes and pagination
 
-Page sizes are defined by each API, not by AzAPICall. `-noPaging` disables automatic continuation and returns only the first response page; it does not set the page size. Without this switch, the module follows supported `nextLink` and Resource Graph `$skipToken` responses. See the Storage limitation under [Supported endpoints](#supported-endpoints).
+Page sizes are defined by each API, not by AzAPICall. `-noPaging` disables automatic continuation and returns only the first response page; it does not set the page size. Without this switch, the module follows supported `nextLink`, Resource Graph `$skipToken` and Storage `NextMarker` responses. See the Storage notes under [Supported endpoints](#supported-endpoints).
 
 **Microsoft Graph:** For the [list groups API](https://learn.microsoft.com/en-us/graph/api/group-list), request up to 999 groups per page using `$top`. Escape the dollar sign in a double-quoted PowerShell URI:
 
@@ -198,6 +338,42 @@ Automatic continuation depends on the API returning a usable token. Some Resourc
 For errors handled by the standard error handler, `-unhandledErrorAction Stop` throws when the error cannot be handled or its applicable retry budget is exhausted. `Continue` and `ContinueQuiet` stop the current request loop and return any previously collected results, allowing the calling script to proceed. They do **not** skip the failed page and continue fetching later pages.
 
 **Returned results may therefore be incomplete.** Inspect logs and API-call tracking before treating them as a complete inventory. `Continue` includes diagnostic details; `ContinueQuiet` omits the parameter dump but still logs the error. Some failures outside the standard handler can still throw regardless of this setting.
+
+### Throttling and retries
+
+When a request is throttled (HTTP 429 and similar), AzAPICall waits as long as the API asks and then retries. It reads the wait from the response: `Retry-After` (seconds or HTTP date), the Cost Management `x-ms-ratelimit-microsoft.costmanagement-*-retry-after` headers, or, for Azure Resource Graph, `x-ms-user-quota-resets-after`. If the response carries none of these, AzAPICall uses its own estimate.
+
+The wait is shared with other requests on the same quota, including requests from `ForEach-Object -Parallel` runspaces that use the same `$azAPICallConf`. Those requests wait until the throttled quota is available again instead of being throttled themselves. Quotas are tracked per scope, so a throttled subscription does not slow down requests to other subscriptions:
+
+| Requests | Shared wait scope |
+| --- | --- |
+| Azure Resource Manager | per subscription (or tenant-level) and per read, write or delete (`POST` counts as a write, except `policyStates/latest/summarize`, which ARM counts as a read); the ARM `/batch` envelopes of `AzAPICallBatch` are a scope of their own |
+| Azure Resource Graph | one scope |
+| Cost Management query | one scope |
+| Microsoft Graph | per first path segment, for example `users` or `groups` |
+| Other endpoints | per host |
+
+Retries are bounded per request: the throttle budget starts again after every successful response, so each page of a list has the full budget. When a budget is exhausted, the call ends as described in [Partial results on errors](#partial-results-on-errors). Change the settings on the configuration returned by `initAzAPICall`:
+
+```POWERSHELL
+$azAPICallConf['throttleSettings'].maxThrottleWaitSeconds = 3600
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `honourRetryAfter` | `$true` | Wait as long as the API asks. `$false` restores the estimated waits of AzAPICall 1.x. |
+| `shareCooldown` | `$true` | Share the wait with other requests on the same quota. |
+| `maxWaitSeconds` | `300` | Upper limit for a single wait. |
+| `jitterMilliseconds` | `500` | Random extra wait after a shared wait, so parallel callers do not retry at the same moment. |
+| `maxThrottleRetries` | `0` | Consecutive throttled retries per call; `0` means unlimited. |
+| `maxThrottleWaitSeconds` | `1800` | Total throttle wait of a request until it succeeds; each page of a list starts again. `0` means unlimited. |
+| `maxTokenRefresh` | `2` | Consecutive token refreshes per call after authentication errors. |
+
+`AuthorizationFailed` responses are retried up to 5 times per call; each call has its own count.
+
+HTTP 529 (Azure Monitor metrics batch API) is handled as throttling: without `Retry-After`, AzAPICall waits 2, 4, 8, 16, 32 and then 60 seconds. A 429 or 529 is handled as throttling whatever its body says (only an authorization or token error code in the body, such as `AuthorizationFailed`, takes its own rule): also when the body is not JSON (for example a gateway's HTML page) or carries a code that otherwise means a transient server error (Microsoft Graph answers some 429s with `UnknownError`).
+
+Server errors are retried for every method, as in 1.4.x: 500, 502, and any status whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`, `InternalServerError`) up to 15 times (16 requests), errors without a body or with a JSON body that has no code and no message (for example `{}`) up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). A write can therefore be sent more than once; send writes that must not run twice (for example a Logs Ingestion `POST`) with your own retry logic, or check the outcome before you resend. When a server error retried this way carries `Retry-After`, AzAPICall waits at least that long (up to `maxWaitSeconds`); a few error codes with a rule of their own keep that rule's wait. Only a 503 or 504 whose JSON error code no rule knows is limited to reads, because a write sent again could run twice. Reads are `GET`, `HEAD`, the `POST`s that only read (Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch), and `metrics:getBatch`), and the envelopes of `AzAPICallBatch`, which carry reads only.
 
 ### AzAPICall Tracking
 
@@ -227,6 +403,8 @@ Example of a successful first request (the first attempt is tracked as `TryCount
   "RawException": null
 }
 ```
+
+`AzAPICallBatch` adds one record per envelope (its `CurrentTask` starts with `AzAPICallBatch envelope:`) and one record per request inside an envelope to `$azAPICallConf['arrayAPICallTrackingBatchItems']`. To count requests, add both lists; see [AzAPICallBatch](#azapicallbatch), "Tracking".
 
 On failure, `RawException` contains the PowerShell error record, not a pre-serialized JSON string. Its JSON representation depends on the error and serialization depth.
 
@@ -265,7 +443,7 @@ If you are using a PowerShell script within a pipeline and an `OIDC` service con
       ScriptType: 'InlineScript'
       Inline: |
         try {
-            Install-Module -Name 'AzAPICall' -RequiredVersion '1.4.2' -ErrorAction Stop
+            Install-Module -Name 'AzAPICall' -RequiredVersion '2.1.0-preview1' -AllowPrerelease -ErrorAction Stop
         }
         catch {
             Write-Warning '33596ac3-5aab-4704-aef2-e1de6ac71f05'
@@ -293,7 +471,7 @@ Line |
 
 ### PowerShell runtime
 
-Use a currently supported PowerShell 7 release. Selected offline regression checks for this review were run on PowerShell 7.6.5; this is not a full live-Azure compatibility certification.
+Use a currently supported PowerShell 7 release. The offline tests of 2.1.0 ran on PowerShell 7.6; this is not a full live-Azure compatibility certification. `AzAPICallBatch` was not tested on versions older than 7.4 (see the known limitations in [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2.1.0.md)).
 
 The module manifest does not declare a minimum PowerShell version. Some code paths use PowerShell 7 features such as `ConvertFrom-Json -AsHashtable`, so Windows PowerShell 5.1 compatibility should not be assumed. The separate [parallel example](pwsh/AzAPICallExample.ps1) checks for PowerShell Core 7 with a minimum version of 7.0.3; that historical minimum is not a recommendation to use an unsupported release.
 
@@ -310,6 +488,8 @@ Authenticate with `Connect-AzAccount` (or the hosting pipeline's Azure login tas
 Your contribution is welcome.
 
 See the [contribution guide](CONTRIBUTING.md) for the development layout, how stable and beta builds work, validation steps, and pull-request guidance.
+
+Found a bug? Please open an issue; the template asks for what helps. A suspected security vulnerability (for example a token sent to the wrong host) should be reported privately instead: see the [security policy](SECURITY.md).
 
 Thanks to the awesome contributors:
 

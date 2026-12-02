@@ -20,7 +20,7 @@ if ($beta) {
         if ($latestAzAPICallBetaVersionInGallery -eq $latestAzAPICallVersionInDev) {
             Write-Host "Version conflict (Gallery/Dev):  $latestAzAPICallBetaVersionInGallery = $latestAzAPICallVersionInDev"
             Write-Host 'For testing use switch parameter -test'
-            Throw 'Please use switch parameter -test, update AzAPICallBeta version or import the new module'
+            throw 'Please use switch parameter -test, update AzAPICallBeta version or import the new module'
         }
     }
 
@@ -71,21 +71,23 @@ if ($beta) {
     }
     catch {
         Write-Host ' building AzAPICallVersion.ps1 failed'
-        Throw
+        throw
     }
 
-    Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
-        Write-Host ' processing:' $PSItem.Name
-        $fileContent = Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose
-        $fileContent | Add-Content -Path .\pwsh\module\build\AzAPICallBeta\functions\AzAPICallFunctions.ps1 -Verbose
-    }
+    #the combined file is written once (one Add-Content per function file let a scanner lock the file between two writes)
+    $combinedFunctions = (Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
+            Write-Host ' processing:' $PSItem.Name
+            #each file ends with exactly one line break, whether or not it has a final newline
+            (Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose).TrimEnd([char[]]"`r`n") + [Environment]::NewLine
+        }) -join ''
+    Set-Content -Path .\pwsh\module\build\AzAPICallBeta\functions\AzAPICallFunctions.ps1 -Value $combinedFunctions -NoNewline -Verbose
 
     try {
         Copy-Item -Path .\pwsh\module\dev\AzAPICall\AzAPICallBeta.psd1 -Destination .\pwsh\module\build\AzAPICallBeta -Verbose -ErrorAction Stop
     }
     catch {
         Write-Host ' Copy AzAPICallBeta.psd1 failed'
-        Throw
+        throw
     }
 
     try {
@@ -93,7 +95,7 @@ if ($beta) {
     }
     catch {
         Write-Host ' Copy AzAPICallBeta.psm1 failed'
-        Throw
+        throw
     }
 
     try {
@@ -101,7 +103,7 @@ if ($beta) {
     }
     catch {
         Write-Host ' Compress-Archive of build\AzAPICallBeta failed'
-        Throw
+        throw
     }
 
     Write-Host "Building one file containing all functions done (module version: $latestAzAPICallVersionInDev)"
@@ -166,21 +168,23 @@ else {
     }
     catch {
         Write-Host ' building AzAPICallVersion.ps1 failed'
-        Throw
+        throw
     }
 
-    Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
-        Write-Host ' processing:' $PSItem.Name
-        $fileContent = Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose
-        $fileContent | Add-Content -Path .\pwsh\module\build\AzAPICall\functions\AzAPICallFunctions.ps1 -Verbose
-    }
+    #the combined file is written once (one Add-Content per function file let a scanner lock the file between two writes)
+    $combinedFunctions = (Get-ChildItem -Path .\pwsh\module\dev\AzAPICall\functions | ForEach-Object -Process {
+            Write-Host ' processing:' $PSItem.Name
+            #each file ends with exactly one line break, whether or not it has a final newline
+            (Get-Content -Path .\pwsh\module\dev\AzAPICall\functions\$($PSItem.Name) -Raw -Verbose).TrimEnd([char[]]"`r`n") + [Environment]::NewLine
+        }) -join ''
+    Set-Content -Path .\pwsh\module\build\AzAPICall\functions\AzAPICallFunctions.ps1 -Value $combinedFunctions -NoNewline -Verbose
 
     try {
         Copy-Item -Path .\pwsh\module\dev\AzAPICall\AzAPICall.psd1 -Destination .\pwsh\module\build\AzAPICall -Verbose -ErrorAction Stop
     }
     catch {
         Write-Host ' Copy AzAPICall.psd1 failed'
-        Throw
+        throw
     }
 
     try {
@@ -188,7 +192,7 @@ else {
     }
     catch {
         Write-Host ' Copy AzAPICall.psm1 failed'
-        Throw
+        throw
     }
 
     try {
@@ -196,7 +200,7 @@ else {
     }
     catch {
         Write-Host ' Compress-Archive of build\AzAPICall failed'
-        Throw
+        throw
     }
 
     Write-Host "Building one file containing all functions done (module version: $latestAzAPICallVersionInDev)"

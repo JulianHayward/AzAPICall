@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/JulianHayward/AzAPICall/blob/main/SECURITY.md
+    about: Please report vulnerabilities privately, not in a public issue - SECURITY.md says how.
+  - name: Usage questions
+    url: https://github.com/JulianHayward/AzAPICall/blob/main/README.md
+    about: The README covers the parameters, AzAPICallBatch with examples, throttling and retries, and the supported endpoints.

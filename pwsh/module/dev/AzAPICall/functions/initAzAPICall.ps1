@@ -1,7 +1,7 @@
 ﻿function initAzAPICall {
 
     [CmdletBinding()]
-    Param
+    param
     (
         [Parameter()]
         [bool]
@@ -53,6 +53,8 @@
     else {
         $AzAPICallConfiguration['AzAPICallRuleSet'].AzAPICallErrorHandler = $funcAzAPICallErrorHandler
     }
+    #internal helper functions travel with the configuration (for runspaces that only define the AzAPICall function text)
+    $AzAPICallConfiguration['AzAPICallInternalFunctions'] = getAzAPICallInternalFunctions
 
     $splatHtParameters = @{
         AzAccountsVersion                   = $AzAccountsVersion
@@ -68,7 +70,24 @@
     Logging -preventWriteOutput $true -logMessage '  Create htParameters succeeded' -logMessageForegroundColor 'Green'
 
     $AzAPICallConfiguration['arrayAPICallTracking'] = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    #one record per item of a batch envelope (AzAPICallBatch); arrayAPICallTracking keeps one record per HTTP request
+    $AzAPICallConfiguration['arrayAPICallTrackingBatchItems'] = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    #AzAPICallBatch: ARM /batch circuit breaker (opt-in -enableARMBatch); shared by all runspaces using this configuration
+    $AzAPICallConfiguration['batchState'] = [System.Collections.Hashtable]::Synchronized(@{ ARMBatchOuterFailures = 0; ARMBatchDisabled = $false; ARMBatchPollTimeoutSeconds = 120; ARGQueriesPerRound = 15 })
     $AzAPICallConfiguration['htBearerAccessToken'] = [System.Collections.Hashtable]::Synchronized((New-Object System.Collections.Hashtable))
+
+    #throttling and retry behaviour; change values on the returned configuration, e.g. $conf['throttleSettings'].maxThrottleWaitSeconds = 3600
+    $AzAPICallConfiguration['throttleSettings'] = @{
+        honourRetryAfter       = $true #wait as long as the server asks (Retry-After); $false restores the pre-2.0.0 estimated waits
+        shareCooldown          = $true #a throttled request makes other requests on the same quota (also in parallel runspaces) wait
+        maxWaitSeconds         = 300 #cap for a single wait
+        jitterMilliseconds     = 500 #random extra wait after a shared cool-down, so parallel callers do not retry at the same instant
+        maxThrottleRetries     = 0 #consecutive throttled retries per call; 0 = unlimited
+        maxThrottleWaitSeconds = 1800 #cumulative throttle wait until a request succeeds (each page of a list starts again); 0 = unlimited
+        maxTokenRefresh        = 2 #consecutive token refreshes per call
+    }
+    #quota scope -> UTC ticks before which requests on that scope wait; shared across runspaces through the configuration
+    $AzAPICallConfiguration['throttleState'] = [System.Collections.Hashtable]::Synchronized(@{})
 
     Logging -preventWriteOutput $true -logMessage ' Get Az context'
     try {
@@ -77,14 +96,13 @@
         Logging -preventWriteOutput $true -logMessage "  Azure cloud environment: $($AzAPICallConfiguration['htParameters'].azureCloudEnvironment)"
     }
     catch {
-        $_
-        Logging -preventWriteOutput $true -logMessage '  Get Az context failed' -logMessageWriteMethod 'Error'
-        Throw 'Error - check the last console output for details'
+        Logging -preventWriteOutput $true -logMessage "  Get Az context failed: $($_)" -logMessageWriteMethod 'Error'
+        throw 'Error - check the last console output for details'
     }
 
     if (-not $AzAPICallConfiguration['checkContext']) {
         Logging -preventWriteOutput $true -logMessage '  Get Az context failed: No context found. Please connect to Azure (run: Connect-AzAccount -tenantId <tenantId>) and re-run the script' -logMessageWriteMethod 'Error'
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
     Logging -preventWriteOutput $true -logMessage '  Get Az context succeeded' -logMessageForegroundColor 'Green'
 
@@ -131,7 +149,7 @@
             }
             catch {
                 Logging -preventWriteOutput $true -logMessage $_
-                Throw 'Error - check the last console output for details'
+                throw 'Error - check the last console output for details'
             }
             if ($newAzContextSet) {
                 Logging -preventWriteOutput $true -logMessage "  New Az context: Tenant:'$($AzAPICallConfiguration['checkContext'].Tenant.Id)' Subscription:'$($AzAPICallConfiguration['checkContext'].Subscription.Name) ($($AzAPICallConfiguration['checkContext'].Subscription.Id))'"
@@ -169,7 +187,7 @@
             }
             catch {
                 Logging -preventWriteOutput $true -logMessage $_
-                Throw 'Error - check the last console output for details'
+                throw 'Error - check the last console output for details'
             }
             if ($newAzContextSet) {
                 Logging -preventWriteOutput $true -logMessage "  New Az context: Tenant:'$($AzAPICallConfiguration['checkContext'].Tenant.Id)' Subscription:'$($AzAPICallConfiguration['checkContext'].Subscription.Name) ($($AzAPICallConfiguration['checkContext'].Subscription.Id))'"
@@ -187,14 +205,14 @@
     }
 
     if (-not $AzAPICallConfiguration['checkContext'].Subscription -and $SkipAzContextSubscriptionValidation -eq $false) {
-        $AzAPICallConfiguration['checkContext'] | Format-List | Out-String
+        Logging -preventWriteOutput $true -logMessage "  Current context:$(($AzAPICallConfiguration['checkContext'] | Format-List | Out-String).TrimEnd())"
         Logging -preventWriteOutput $true -logMessage '  Check Az context failed: Az context is not set to any Subscription'
         Logging -preventWriteOutput $true -logMessage "  Set Az context to a subscription by running: Set-AzContext -subscription 'subscriptionId' (run Get-AzSubscription to get the list of available Subscriptions). When done re-run the script"
         Logging -preventWriteOutput $true -logMessage '  OR'
         Logging -preventWriteOutput $true -logMessage "  Use parameter -SubscriptionId4AzContext - e.g. initAzAPICall -SubscriptionId4AzContext 'subscriptionId'"
         Logging -preventWriteOutput $true -logMessage '  OR'
         Logging -preventWriteOutput $true -logMessage '  Use parameter -SkipAzContextSubscriptionValidation - e.g. initAzAPICall -SkipAzContextSubscriptionValidation $true'
-        Throw 'Error - check the last console output for details'
+        throw 'Error - check the last console output for details'
     }
     else {
         Logging -preventWriteOutput $true -logMessage "   Az context Tenant: '$($AzAPICallConfiguration['checkContext'].Tenant.Id)'" -logMessageForegroundColor 'Yellow'

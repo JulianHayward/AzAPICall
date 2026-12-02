@@ -1,4 +1,4 @@
-﻿function AzAPICall {
+function AzAPICall {
     <#
     .SYNOPSIS
     Short description
@@ -44,7 +44,7 @@
     Parameter description
 
     .EXAMPLE
-    PS C:\> $aadgroups = AzAPICall -uri "https://graph.microsoft.com/v1.0/groups?`$top=999&`$filter=(mailEnabled eq false and securityEnabled eq true)&`$select=id,createdDateTime,displayName,description&`$orderby=displayName asc" -method "GET" -currentTask "Microsoft Graph API: Get - Groups" -listenOn "Value" -consistencyLevel "eventual" -noPaging $true
+    PS C:\> $aadgroups = AzAPICall -uri "https://graph.microsoft.com/v1.0/groups?`$top=999&`$filter=(mailEnabled eq false and securityEnabled eq true)&`$select=id,createdDateTime,displayName,description&`$orderby=displayName asc" -method "GET" -currentTask "Microsoft Graph API: Get - Groups" -listenOn "Value" -consistencyLevel "eventual" -noPaging
 
     .NOTES
     General notes
@@ -103,8 +103,26 @@
 
         [Parameter()]
         [string]
-        $saResourceGroupName
+        $saResourceGroupName,
+
+        #internal (AzAPICallBatch): filled with how the call ended (Outcome, StatusCode, Tries, Pages, ErrorBody, Reason)
+        [Parameter(DontShow)]
+        [hashtable]
+        $internalCallInfo
     )
+
+    #internal helper functions: defined in the module; in a runspace that only has the AzAPICall function text
+    #(getAzAPICallFunctions) they are defined here, in this call's scope, from the configuration
+    if (-not (Test-Path -LiteralPath 'function:azAPICallUnroll') -and $AzAPICallConfiguration['AzAPICallInternalFunctions']) {
+        foreach ($internalFunction in $AzAPICallConfiguration['AzAPICallInternalFunctions'].GetEnumerator()) {
+            if (-not (Test-Path -LiteralPath "function:$($internalFunction.Key)")) {
+                Set-Item -LiteralPath "function:$($internalFunction.Key)" -Value $internalFunction.Value
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath 'function:azAPICallUnroll')) {
+        throw 'Error - AzAPICall internal functions are missing: use a configuration created by initAzAPICall of the same AzAPICall version'
+    }
 
     function debugAzAPICall {
         param (
@@ -123,6 +141,8 @@
         }
     }
 
+
+
     #Set defaults
     if (-not $method) { $method = 'GET' }
     if (-not $currentTask) {
@@ -137,9 +157,49 @@
     $tryCounterUnexpectedError = 0
     $tryCounterConnectionRelatedError = 0
     $retryAuthorizationFailed = 5
-    #$retryAuthorizationFailedCounter = 0
+    #throttle and retry settings: created by initAzAPICall; defaults apply for configurations without them
+    $throttleSettings = @{
+        honourRetryAfter       = $true
+        shareCooldown          = $true
+        maxWaitSeconds         = 300
+        jitterMilliseconds     = 500
+        maxThrottleRetries     = 0
+        maxThrottleWaitSeconds = 1800
+        maxTokenRefresh        = 2
+    }
+    if ($AzAPICallConfiguration['throttleSettings']) {
+        foreach ($throttleSettingKey in @($AzAPICallConfiguration['throttleSettings'].Keys)) {
+            $throttleSettings[$throttleSettingKey] = $AzAPICallConfiguration['throttleSettings'][$throttleSettingKey]
+        }
+    }
+    #shared cool-downs (quota scope -> UTC ticks); $null for configurations created before 2.0.0
+    $throttleState = $AzAPICallConfiguration['throttleState']
+    #retry budgets for this invocation; a hashtable so the error handler (child scope) can update it
+    $retryState = @{
+        AuthorizationFailed = 0     #AuthorizationFailed retries; limit $retryAuthorizationFailed; kept across pages
+        TokenRefresh        = 0     #consecutive token refreshes; reset on success
+        Throttle            = 0     #consecutive throttled retries; reset on success
+        ThrottleWaitSeconds = 0.0   #throttle wait since the last success; reset on success (so each page of a list has the full budget)
+    }
     $apiCallResultsCollection = [System.Collections.ArrayList]@()
     $initialUri = $uri
+    #internal (AzAPICallBatch): how this call ended; Outcome Success, Returned (a value returned instead of the
+    #result), Skipped (skipOnErrorCode) or Failed (unhandled error under Continue/ContinueQuiet, or a budget ran out)
+    if ($null -ne $internalCallInfo) {
+        $internalCallInfo.Outcome = $null
+        $internalCallInfo.StatusCode = $null
+        $internalCallInfo.Tries = 0
+        $internalCallInfo.Pages = 0
+        $internalCallInfo.ErrorBody = $null
+        $internalCallInfo.Reason = $null
+    }
+    function setCallInfo {
+        param ([Parameter(Mandatory)][string]$outcome, [string]$reason)
+        if ($null -ne $internalCallInfo) {
+            $internalCallInfo.Outcome = $outcome
+            if ($reason) { $internalCallInfo.Reason = $reason }
+        }
+    }
     $restartDueToDuplicateNextlinkCounter = 0
 
 
@@ -156,66 +216,47 @@
 
 
     do {
-        if ($uri -notlike 'https://*') {
+        #reset per attempt: never evaluate a status, body or exception left over from a previous attempt
+        $catchResult = $null
+        $catchResultPlain = $null
+        $storageExit = $null
+        $rawException = $null
+        $azAPIRequest = $null
+        $actualStatusCode = $null
+        $actualStatusCodePhrase = $null
+        $storageResponseXML = $null
+        $retryAfterSeconds = $null
+        $targetCluster = $null
+
+        #an invalid uri (for example an empty host) can never succeed: stop instead of retrying it as a response-less error
+        $parsedUri = $null
+        if ($uri -notlike 'https://*' -or -not [uri]::TryCreate($uri, [System.UriKind]::Absolute, [ref]$parsedUri)) {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
             throw "Error - check uri: '$uri'"
         }
+        #the default port written out (https://management.azure.com:443/...) is the same uri: removed from the host part, so the
+        #error rules, the paging and the read-only checks, which compare uris as text, see it as written without the port
+        $uri = $uri -replace '^(https://[^/?#:@]+):443(?=[/?#]|$)', '$1'
 
-        $uriSplitted = $uri.split('/')
-        if ($AzAPICallConfiguration['azAPIEndpointUrls'].Storage.where({ [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($_))" })) {
-            $targetEndpoint = 'Storage'
-        }
-        elseif ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].MonitorIngest))") {
-            $targetEndpoint = 'MonitorIngest'
-        }
-        elseif ([System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($AzAPICallConfiguration['azAPIEndpointUrls'].Kusto))") {
-            $targetEndpoint = 'Kusto'
-        }
-        else {
-            if (-not ($AzApiCallConfiguration['azAPIEndpoints']).($uriSplitted[2])) {
-                if ($uriSplitted[2] -like "*.$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM.replace('https://',''))") {
-                    $armUriSplitted = $uriSplitted[2].split('.')
-                    if ($armUriSplitted[0] -in $AzApiCallConfiguration['htParameters'].ARMLocations) {
-                        if (($AzApiCallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].ARM).replace('https://', '')))) {
-                            #$targetEndpoint = 'ARM'
-                            $targetEndpoint = ($AzApiCallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].ARM).replace('https://', '')))
-                        }
-                        else {
-                            throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
-                        }
-                    }
-                    else {
-                        Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
-                        Logging -preventWriteOutput $true -logMessage "!c712e5a2 Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
-                        throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
-                    }
-                }
-                else {
-                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
-                    Logging -preventWriteOutput $true -logMessage "!ab981d8f Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
-                    throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
-                }
-            }
-            else {
-                $targetEndpoint = ($AzApiCallConfiguration['azAPIEndpoints']).($uriSplitted[2])
-            }
-        }
+        $targetEndpoint = azAPICallGetTargetEndpoint -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration
 
         if ($targetEndpoint -eq 'Kusto') {
-            $targetCluster = "$($uriSplitted[0])//$($uriSplitted[2])"
+            #scheme and host only (a query or fragment right after the host is not part of the cluster, the token audience)
+            #(taken from the uri as written: the token store is case sensitive, [uri].Host would be lower case)
+            $targetCluster = [regex]::Match($uri, '^https://[^/?#]+').Value
             if (-not $AzAPICallConfiguration['htBearerAccessToken'].($targetCluster)) {
-                createBearerToken -targetEndPoint $targetEndpoint -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
+                $null = createBearerToken -targetEndPoint $targetEndpoint -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
             }
         }
         else {
             if ($targetEndPoint -like 'ARM*' -and $targetEndPoint -ne 'ARM') {
                 if (-not $AzAPICallConfiguration['htBearerAccessToken'].ARM) {
-                    createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
+                    $null = createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
                 }
             }
             else {
                 if (-not $AzAPICallConfiguration['htBearerAccessToken'].($targetEndpoint)) {
-                    createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                    $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
                 }
             }
         }
@@ -254,11 +295,21 @@
             }
 
             if ($consistencyLevel) {
-                $Header = @{
-                    'Content-Type'     = 'application/json';
-                    'Authorization'    = "Bearer $($AzAPICallConfiguration['htBearerAccessToken'].$targetEndpoint)";
-                    'ConsistencyLevel' = "$consistencyLevel"
+                #added to the header above, which already carries the right token (regional ARM and Kusto store theirs elsewhere)
+                $Header['ConsistencyLevel'] = "$consistencyLevel"
+            }
+        }
+
+        #shared throttle cool-down: wait if this quota scope was throttled (by this or another call/runspace)
+        $throttleScope = azAPICallGetThrottleScope -Uri $uri -Method $method -TargetEndpoint $targetEndpoint -TargetCluster $targetCluster
+        if ($throttleState -and $throttleSettings.shareCooldown) {
+            $coolDownMilliseconds = azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope $throttleScope
+            if ($coolDownMilliseconds -gt 0) {
+                if ($throttleSettings.jitterMilliseconds -gt 0) {
+                    $coolDownMilliseconds += Get-Random -Minimum 0 -Maximum ([int]$throttleSettings.jitterMilliseconds + 1)
                 }
+                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - throttle cool-down '$throttleScope': waiting $([Math]::Round($coolDownMilliseconds / 1000, 1)) seconds"
+                Start-Sleep -Milliseconds ([int]$coolDownMilliseconds)
             }
         }
 
@@ -287,6 +338,13 @@
         }
         catch {
             $rawException = $_
+            #the exception keeps the request it was thrown for, including the bearer token: remove the token at once (the exception
+            #stays in $Error and is kept in the API call tracking, which callers export, for example with ConvertTo-Json)
+            foreach ($requestMessage in @($rawException.TargetObject, $rawException.Exception.Response.RequestMessage)) {
+                if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
+                    $null = $requestMessage.Headers.Remove('Authorization')
+                }
+            }
             if ($rawException.tostring() -eq 'No such host is known.' -or $rawException.tostring() -eq 'Connection timed out') {
                 $tryCounterConnectionRelatedError++
                 $connectionRelatedError = $true
@@ -301,6 +359,8 @@
                         $actualStatusCode = 'n/a'
                     }
                     $actualStatusCodePhrase = $rawException.Exception.Response.StatusCode
+                    #wait requested by the server (Retry-After and service-specific headers); used by the error handler
+                    $retryAfterSeconds = azAPICallGetRetryAfterSeconds -Headers $rawException.Exception.Response.Headers
                 }
                 else {
                     $actualStatusCodePhrase = 'n/a'
@@ -316,11 +376,19 @@
                     $catchResult = $catchResultPlain
                     $tryCounterUnexpectedError++
                     if ($targetEndpoint -eq 'Storage' -and $catchResult -like '*InvalidAuthenticationInfoServer*The token is expired.') {
-                        Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - try #$tryCounter; returned: (StatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))) '$($catchResult.error.code)' | '$($catchResult.error.message)' - requesting new bearer token ($targetEndpoint)"
-                        createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
-                        Start-Sleep -Seconds 2
-                        $saTokenRefreshed = $true
-                        $notTryCounter = $true
+                        $retryState.TokenRefresh++
+                        if ($retryState.TokenRefresh -gt $throttleSettings.maxTokenRefresh) {
+                            Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                            #ends the call after this attempt is tracked (below)
+                            $storageExit = 'TokenRefreshBudgetExhausted'
+                        }
+                        else {
+                            Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - try #$tryCounter; returned: (StatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))) '$($catchResult.error.code)' | '$($catchResult.error.message)' - requesting new bearer token ($targetEndpoint)"
+                            $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                            Start-Sleep -Seconds 2
+                            $saTokenRefreshed = $true
+                            $notTryCounter = $true
+                        }
                     }
                     elseif ($targetEndpoint -eq 'Storage' -and ($catchResult -like '*AuthorizationFailure*' -or $catchResult -like '*AuthorizationPermissionDenied*' -or $catchResult -like '*AuthorizationPermissionMismatch*' -or $catchResult -like '*name or service not known*')) {
                         if ($catchResult -like '*AuthorizationPermissionDenied*' -or $catchResult -like '*AuthorizationPermissionMismatch*') {
@@ -335,22 +403,27 @@
                                 Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - Contribution request: please verify if the Storage Account's ResourceGroup '$($saResourceGroupName)' is a managed Resource Group, if yes please check if the Resource Group Name is listed here: https://github.com/JulianHayward/AzSchnitzels/blob/main/info/managedResourceGroups.txt"
                             }
 
+                            #returned after this attempt is tracked (below)
                             if ($catchResult -like '*AuthorizationPermissionDenied*') {
-                                return 'AuthorizationPermissionDenied'
+                                $storageExit = 'AuthorizationPermissionDenied'
                             }
-                            if ($catchResult -like '*AuthorizationPermissionMismatch*') {
-                                return 'AuthorizationPermissionMismatch'
+                            elseif ($catchResult -like '*AuthorizationPermissionMismatch*') {
+                                $storageExit = 'AuthorizationPermissionMismatch'
                             }
                         }
-
-                        if ($catchResult -like '*AuthorizationFailure*') {
+                        elseif ($catchResult -like '*AuthorizationFailure*') {
                             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> $catchResult -> returning string 'AuthorizationFailure'"
-                            return 'AuthorizationFailure'
+                            $storageExit = 'AuthorizationFailure'
                         }
-                        if ($catchResult -like '*name or service not known*') {
+                        elseif ($catchResult -like '*name or service not known*') {
                             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> $catchResult -> returning string 'ResourceUnavailable'"
-                            return 'ResourceUnavailable'
+                            $storageExit = 'ResourceUnavailable'
                         }
+                    }
+                    elseif ($actualStatusCode -eq 429 -or $actualStatusCode -eq 529) {
+                        #throttling whose body is not JSON (for example a gateway's text or HTML page): the error handler's
+                        #throttle rule matches on the status alone, so it waits (Retry-After, shared cool-down) as for a JSON body
+                        $tryCounterUnexpectedError--
                     }
                     else {
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) $($rawException)"
@@ -363,6 +436,11 @@
         $endAPICall = Get-Date
         $durationAPICall = New-TimeSpan -Start $startAPICall -End $endAPICall
 
+        #a successful response keeps its request too (returned as is with -listenOn Raw): remove the token there as well
+        if ($azAPIRequest.BaseResponse.RequestMessage -is [System.Net.Http.HttpRequestMessage]) {
+            $null = $azAPIRequest.BaseResponse.RequestMessage.Headers.Remove('Authorization')
+        }
+
         if (-not $notTryCounter) {
             $tryCounter++
         }
@@ -370,6 +448,12 @@
 
         #API Call Tracking
         $tstmp = (Get-Date -Format 'yyyyMMddHHmmssms')
+        if ($null -ne $internalCallInfo) {
+            #internal (AzAPICallBatch): last status, attempts and error body of this call
+            $internalCallInfo.StatusCode = $actualStatusCode
+            $internalCallInfo.Tries = $tryCounter
+            $internalCallInfo.ErrorBody = $(if ($actualStatusCode -in 200..204) { $null } else { $catchResult })
+        }
         $null = $AzApiCallConfiguration['arrayAPICallTracking'].Add([PSCustomObject]@{
                 CurrentTask                          = $currentTask
                 TargetEndpoint                       = $targetEndpoint
@@ -378,7 +462,7 @@
                 TryCounter                           = $tryCounter
                 TryCounterUnexpectedError            = $tryCounterUnexpectedError
                 TryCounterConnectionRelatedError     = $tryCounterConnectionRelatedError
-                RetryAuthorizationFailedCounter      = $retryAuthorizationFailedCounter
+                RetryAuthorizationFailedCounter      = $(if ($retryState.AuthorizationFailed) { $retryState.AuthorizationFailed } else { $null })
                 RestartDueToDuplicateNextlinkCounter = $restartDueToDuplicateNextlinkCounter
                 TimeStamp                            = $tstmp
                 Duration                             = $durationAPICall.TotalSeconds
@@ -386,6 +470,21 @@
                 StatusCodePhrase                     = $actualStatusCodePhrase
                 RawException                         = $rawException
             })
+
+        #Storage answers that end the call (see the catch block above), now that the attempt is tracked
+        if ($storageExit -eq 'TokenRefreshBudgetExhausted') {
+            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                setCallInfo -outcome 'Failed' -reason "token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint)"
+                break
+            }
+            else {
+                throw 'Error - check the last console output for details'
+            }
+        }
+        elseif ($storageExit) {
+            setCallInfo -outcome 'Returned'
+            return $storageExit
+        }
 
         if ($saTokenRefreshed) {
             $saTokenRefreshed = $false
@@ -402,35 +501,115 @@
                 debugAzAPICall -debugMessage 'unexpectedError: false'
                 if ($actualStatusCode -notin 200..204) {
                     #if the token has exired it would only return statuscode 401 (ExpiredAuthenticationToken) and not the actual statuscode
-                    if ($listenOn -eq 'StatusCode' -and ($actualStatusCode -ne 401 -and $catchResult.error.code -ne 'ExpiredAuthenticationToken')) {
+                    #an exception without an HTTP response has no status to return: it goes to the error rules (retried, then per unhandledErrorAction)
+                    if ($listenOn -eq 'StatusCode' -and $actualStatusCode -is [int] -and ($actualStatusCode -ne 401 -and $catchResult.error.code -ne 'ExpiredAuthenticationToken')) {
+                        setCallInfo -outcome 'Success'
                         return [int32]$actualStatusCode
                     }
                     else {
                         debugAzAPICall -debugMessage "apiStatusCode: '$($actualStatusCode)' ($($actualStatusCodePhrase))"
-                        if ($actualStatusCode -in $skipOnErrorCode) {
+                        if ($skipOnErrorCode -and $actualStatusCode -in $skipOnErrorCode) {
                             debugAzAPICall -debugMessage "skipOnErrorCode: '$($skipOnErrorCode-join ', ')' == apiStatusCode: '$($actualStatusCode)' -> skip"
+                            setCallInfo -outcome 'Skipped'
+                            break
+                        }
+                        #HEAD 404: the answer (does not exist) is final; there is no body for an error rule to look at
+                        if ($method -eq 'HEAD' -and $actualStatusCode -eq 404) {
+                            setCallInfo -outcome 'Success'
                             break
                         }
 
                         $function:AzAPICallErrorHandler = $AzAPICallConfiguration['AzAPICallRuleSet'].AzAPICallErrorHandler
                         $AzAPICallErrorHandlerResponse = AzAPICallErrorHandler #-AzAPICallConfiguration $AzAPICallConfiguration -uri $uri -catchResult $catchResult -currentTask $currentTask -tryCounter $tryCounter -retryAuthorizationFailed $retryAuthorizationFailed
 
-                        if ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
+                        if ($AzAPICallErrorHandlerResponse.action -eq 'refreshToken') {
+                            $retryState.TokenRefresh++
+                            $tokenRefreshLimit = $throttleSettings.maxTokenRefresh
+                            if ($AzAPICallErrorHandlerResponse.tokenRefreshLimit) {
+                                $tokenRefreshLimit = $AzAPICallErrorHandlerResponse.tokenRefreshLimit
+                            }
+                            if ($retryState.TokenRefresh -gt $tokenRefreshLimit) {
+                                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($tokenRefreshLimit refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                    setCallInfo -outcome 'Failed' -reason "token refresh budget exhausted ($tokenRefreshLimit refreshes, $targetEndpoint)"
+                                    break
+                                }
+                                else {
+                                    throw 'Error - check the last console output for details'
+                                }
+                            }
+                            if ($AzAPICallErrorHandlerResponse.retryAfterSeconds -gt 0) {
+                                Start-Sleep -Milliseconds ([int]([double]$AzAPICallErrorHandlerResponse.retryAfterSeconds * 1000))
+                            }
+                            if ($targetEndpoint -eq 'Kusto') {
+                                $null = createBearerToken -targetEndPoint 'Kusto' -TargetCluster $targetCluster -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                            elseif ($targetEndpoint -like 'ARM*') {
+                                $null = createBearerToken -targetEndPoint 'ARM' -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                            else {
+                                $null = createBearerToken -targetEndPoint $targetEndpoint -AzAPICallConfiguration $AzAPICallConfiguration
+                            }
+                        }
+                        elseif ($AzAPICallErrorHandlerResponse.action -eq 'retry' -or $AzAPICallErrorHandlerResponse.action -eq 'break' -or $AzAPICallErrorHandlerResponse.action -eq 'return' -or $AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
                             if ($AzAPICallErrorHandlerResponse.action -eq 'retry') {
                                 debugAzAPICall -debugMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - retry"
+                                #the error handler returns the delay instead of sleeping itself
+                                if ($AzAPICallErrorHandlerResponse.retryAfterSeconds -gt 0) {
+                                    $retryWaitSeconds = [double]$AzAPICallErrorHandlerResponse.retryAfterSeconds
+                                    if ($retryWaitSeconds -gt $throttleSettings.maxWaitSeconds) {
+                                        Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - requested wait $retryWaitSeconds seconds capped at maxWaitSeconds $($throttleSettings.maxWaitSeconds)"
+                                        $retryWaitSeconds = $throttleSettings.maxWaitSeconds
+                                    }
+                                    if ($AzAPICallErrorHandlerResponse.throttled) {
+                                        #throttle budget: consecutive throttled retries (0 = unlimited) and cumulative throttle wait since the last success (0 = unlimited)
+                                        $retryState.Throttle++
+                                        $retryState.ThrottleWaitSeconds += $retryWaitSeconds
+                                        $throttleBudgetExhausted = $null
+                                        if ($throttleSettings.maxThrottleRetries -gt 0 -and $retryState.Throttle -gt $throttleSettings.maxThrottleRetries) {
+                                            $throttleBudgetExhausted = "maxThrottleRetries $($throttleSettings.maxThrottleRetries) reached"
+                                        }
+                                        elseif ($throttleSettings.maxThrottleWaitSeconds -gt 0 -and $retryState.ThrottleWaitSeconds -gt $throttleSettings.maxThrottleWaitSeconds) {
+                                            $throttleBudgetExhausted = "cumulative throttle wait would exceed maxThrottleWaitSeconds $($throttleSettings.maxThrottleWaitSeconds)"
+                                        }
+                                        if ($throttleBudgetExhausted) {
+                                            Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - throttle budget exhausted ($throttleBudgetExhausted; throttled retries: $($retryState.Throttle - 1); waited: $($retryState.ThrottleWaitSeconds - $retryWaitSeconds) seconds) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                                setCallInfo -outcome 'Failed' -reason "throttle budget exhausted ($throttleBudgetExhausted)"
+                                                break
+                                            }
+                                            else {
+                                                throw 'Error - check the last console output for details'
+                                            }
+                                        }
+                                    }
+                                    if ($AzAPICallErrorHandlerResponse.throttled -and $throttleState -and $throttleSettings.shareCooldown) {
+                                        #publish the cool-down for this quota scope (keep the later one); the gate before the next attempt waits
+                                        $null = azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope $throttleScope -setSeconds $retryWaitSeconds
+                                    }
+                                    else {
+                                        Start-Sleep -Milliseconds ([int]($retryWaitSeconds * 1000))
+                                    }
+                                }
                             }
                             if ($AzAPICallErrorHandlerResponse.action -eq 'break') {
+                                setCallInfo -outcome 'Failed'
                                 break
                             }
                             if ($AzAPICallErrorHandlerResponse.action -eq 'return') {
+                                setCallInfo -outcome 'Returned'
                                 return $AzAPICallErrorHandlerResponse.returnVar
                             }
                             if ($AzAPICallErrorHandlerResponse.action -eq 'returnCollection') {
+                                setCallInfo -outcome 'Returned'
+                                #AzAPICallBatch: the output is the collection of pages, not a value of the error rule
+                                if ($null -ne $internalCallInfo) { $internalCallInfo.ReturnedCollection = $true }
                                 return $apiCallResultsCollection
                             }
                         }
                         else {
                             Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] `$AzAPICallErrorHandlerResponse.action unexpected (`$AzAPICallErrorHandlerResponse.action = '$($AzAPICallErrorHandlerResponse.action)') - breaking" -logMessageForegroundColor 'darkred'
+                            setCallInfo -outcome 'Failed' -reason "unexpected error handler action $($AzAPICallErrorHandlerResponse.action)"
                             break
                         }
 
@@ -438,6 +617,10 @@
                 }
                 else {
                     debugAzAPICall -debugMessage "apiStatusCode: '$actualStatusCode' ($($actualStatusCodePhrase))"
+                    #a successful response resets the consecutive budgets (the AuthorizationFailed budget is kept per invocation)
+                    $retryState.TokenRefresh = 0
+                    $retryState.Throttle = 0
+                    $retryState.ThrottleWaitSeconds = 0.0
 
                     if ($targetEndPoint -eq 'Storage') {
                         try {
@@ -466,6 +649,7 @@
                                     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] '$currentTask' uri='$uri' Command 'ConvertFrom-Json -AsHashtable' succeeded. Please file an issue at the AzGovViz GitHub repository (aka.ms/AzGovViz) and provide a dump (scrub subscription Id and company identifyable names) of the resource (portal JSOn view) - Thank you!" -logMessageForegroundColor 'darkred'
                                     #$azAPIRequestConvertedFromJsonAsHashTable | ConvertTo-Json -Depth 99
                                     if ($currentTask -like 'Getting Resource Properties*') {
+                                        setCallInfo -outcome 'Returned'
                                         return 'convertfromJSONError'
                                     }
                                     throw 'throwing - Command ConvertFrom-Json failed (*different casing*)'
@@ -476,6 +660,7 @@
                                     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] '$currentTask' uri='$uri' Command 'ConvertFrom-Json -AsHashtable' failed. Please file an issue at the AzGovViz GitHub repository (aka.ms/AzGovViz) and provide a dump (scrub subscription Id and company identifyable names) of the resource (portal JSOn view) - Thank you!" -logMessageForegroundColor 'darkred'
                                     #$azAPIRequest.Content
                                     if ($currentTask -like 'Getting Resource Properties*') {
+                                        setCallInfo -outcome 'Returned'
                                         return 'convertfromJSONError'
                                     }
                                     throw 'throwing - Command ConvertFrom-Json -AsHashtable failed (*different casing*)'
@@ -492,172 +677,105 @@
                                     $contentTypeName = "$($azAPIRequest.Content.GetType().Name) ($($azAPIRequest.Content.GetType().BaseType))"
                                 }
                                 Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] '$currentTask' uri='$uri' Returning response content (`$azAPIRequest.Content) as is [$contentTypeName]" -logMessageForegroundColor 'DarkGray'
+                                setCallInfo -outcome 'Success'
                                 return $azAPIRequest.Content
                             }
                         }
                     }
 
-                    if ($listenOn -eq 'Headers') {
-                        debugAzAPICall -debugMessage "listenOn=Headers ($((($azAPIRequest.Headers)).count))"
-                        $null = $apiCallResultsCollection.Add($azAPIRequest.Headers)
-                    }
-                    elseif ($listenOn -eq 'Content') {
-                        debugAzAPICall -debugMessage "listenOn=Content ($((($azAPIRequestConvertedFromJson)).count))"
-                        if ($uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*") {
-                            $null = $apiCallResultsCollection.AddRange($azAPIRequestConvertedFromJson.data)
-                        }
-                        else {
-                            $null = $apiCallResultsCollection.Add($azAPIRequestConvertedFromJson)
-                        }
-                    }
-                    elseif ($listenOn -eq 'StatusCode') {
+                    if ($listenOn -eq 'StatusCode') {
                         debugAzAPICall -debugMessage "listenOn=StatusCode ($actualStatusCode)"
-                        #$null = $apiCallResultsCollection.Add($actualStatusCode)
+                        setCallInfo -outcome 'Success'
                         return [int32]$actualStatusCode
                     }
-                    elseif ($listenOn -eq 'ContentProperties') {
-                        debugAzAPICall -debugMessage "listenOn=ContentProperties ($(($azAPIRequestConvertedFromJson.properties.rows).count))"
-                        if (($azAPIRequestConvertedFromJson.properties.rows).Count -gt 0) {
-                            $null = $apiCallResultsCollection.Add($azAPIRequestConvertedFromJson)
-                        }
+                    $addResponseSplat = @{
+                        listenOn        = $listenOn
+                        collection      = $apiCallResultsCollection
+                        content         = $azAPIRequestConvertedFromJson
+                        rawResponse     = $azAPIRequest
+                        isResourceGraph = ($uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*")
                     }
-                    elseif ($listenOn -eq 'Raw') {
-                        debugAzAPICall -debugMessage "listenOn=Raw ($(($azAPIRequest).count))"
-                        $null = $apiCallResultsCollection.Add($azAPIRequest)
-                    }
-                    else {
-                        if (($azAPIRequestConvertedFromJson).value) {
-                            debugAzAPICall -debugMessage "listenOn=Default(Value) value exists ($((($azAPIRequestConvertedFromJson).value).count))"
-                            foreach ($entry in $azAPIRequestConvertedFromJson.value) {
-                                $null = $apiCallResultsCollection.Add($entry)
-                            }
-                        }
-                        else {
-                            debugAzAPICall -debugMessage 'listenOn=Default(Value) value not exists; return empty array'
-                        }
-                    }
+                    debugAzAPICall -debugMessage (azAPICallAddResponseToCollection @addResponseSplat)
+                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages++ }
 
                     $isMore = $false
                     if (-not $noPaging) {
-                        if (-not [string]::IsNullOrWhiteSpace($azAPIRequestConvertedFromJson.nextLink)) {
+                        $nextPageSplat = @{
+                            content            = $azAPIRequestConvertedFromJson
+                            uri                = $uri
+                            body               = $body
+                            isResourceGraph    = ($uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*")
+                            storageResponseXML = $storageResponseXML
+                        }
+                        $nextPage = azAPICallGetNextPage @nextPageSplat
+                        if ($nextPage.kind -eq 'skipToken') {
                             $isMore = $true
-                            if ($uri -eq $azAPIRequestConvertedFromJson.nextLink) {
+                            if ($nextPage.isDuplicate) {
                                 if ($restartDueToDuplicateNextlinkCounter -gt 3) {
-                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicateNextlinkCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
+                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicateSkipTokenCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
                                     throw 'Error - check the last console output for details'
                                 }
                                 else {
                                     $restartDueToDuplicateNextlinkCounter++
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri is equal to nextLinkUri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri: $uri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: nextLinkUri: $($azAPIRequestConvertedFromJson.nextLink)"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: re-starting (#$($restartDueToDuplicateNextlinkCounter)) '$currentTask'"
+                                    debugAzAPICall -debugMessage "skipTokenLog: `$skipToken: $($nextPage.skipToken) is equal to previous skipToken"
+                                    debugAzAPICall -debugMessage 'skipTokenLog: re-starting'
                                     $apiCallResultsCollection = [System.Collections.ArrayList]@()
-                                    $uri = $initialUri
-                                    Start-Sleep -Seconds 10
+                                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages = 0 }
                                 }
                             }
-                            else {
-                                $uri = $azAPIRequestConvertedFromJson.nextLink
-                                $notTryCounter = $true
-                                if ($uri -match ':443') {
-                                    $uri = $uri.replace(':443', '')
-                                }
+                            if ($null -ne $nextPage.body) {
+                                debugAzAPICall -debugMessage "`$body: $($nextPage.body)"
+                                $body = $nextPage.body
                             }
-                            debugAzAPICall -debugMessage "nextLink: $Uri"
-                        }
-                        elseif ($azAPIRequestConvertedFromJson.'$skipToken' -and $uri -like "$($AzApiCallConfiguration['azAPIEndpointUrls'].ARM)/providers/Microsoft.ResourceGraph/*") {
-                            $isMore = $true
-                            if ($body) {
-                                $bodyHt = $body | ConvertFrom-Json -AsHashtable
-                                if ($bodyHt.options) {
-                                    if ($bodyHt.options.'$skiptoken') {
-                                        if ($bodyHt.options.'$skiptoken' -eq $azAPIRequestConvertedFromJson.'$skipToken') {
-                                            if ($restartDueToDuplicateNextlinkCounter -gt 3) {
-                                                Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicateSkipTokenCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
-                                                throw 'Error - check the last console output for details'
-                                            }
-                                            else {
-                                                $restartDueToDuplicateNextlinkCounter++
-                                                debugAzAPICall -debugMessage "skipTokenLog: `$skipToken: $($azAPIRequestConvertedFromJson.'$skipToken') is equal to previous skipToken"
-                                                debugAzAPICall -debugMessage 'skipTokenLog: re-starting'
-                                                $apiCallResultsCollection = [System.Collections.ArrayList]@()
-                                                $bodyht.options.remove('$skiptoken')
-                                                debugAzAPICall -debugMessage "`$body: $($bodyHt | ConvertTo-Json -Depth 99 | Out-String)"
-                                            }
-                                        }
-                                        else {
-                                            $bodyHt.options.'$skiptoken' = $azAPIRequestConvertedFromJson.'$skipToken'
-                                        }
-                                    }
-                                    else {
-                                        $bodyHt.options.'$skiptoken' = $azAPIRequestConvertedFromJson.'$skipToken'
-                                    }
-                                }
-                                else {
-                                    $bodyHt.options = @{}
-                                    $bodyHt.options.'$skiptoken' = $azAPIRequestConvertedFromJson.'$skipToken'
-                                }
-                                debugAzAPICall -debugMessage "`$body: $($bodyHt | ConvertTo-Json -Depth 99 | Out-String)"
-                                $body = $bodyHt | ConvertTo-Json -Depth 99
-                            }
-
                             $notTryCounter = $true
-                            debugAzAPICall -debugMessage "`$skipToken: $($azAPIRequestConvertedFromJson.'$skipToken')"
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
-                        elseif (-not [string]::IsNullOrWhiteSpace($azAPIRequestConvertedFromJson.'@oData.nextLink')) {
+                        elseif ($nextPage.kind -in @('nextLink', 'odataNextLink', 'propertiesNextLink')) {
                             $isMore = $true
-                            if ($uri -eq $azAPIRequestConvertedFromJson.'@odata.nextLink') {
+                            if ($nextPage.isDuplicate) {
+                                $duplicateCounterName = @{ nextLink = 'restartDueToDuplicateNextlinkCounter'; odataNextLink = 'restartDueToDuplicate@odataNextlinkCounter'; propertiesNextLink = 'restartDueToDuplicateNextlinkCounter' }[$nextPage.kind]
+                                $nextLinkName = @{ nextLink = 'nextLinkUri'; odataNextLink = '@odata.nextLinkUri'; propertiesNextLink = 'nextLinkUri' }[$nextPage.kind]
                                 if ($restartDueToDuplicateNextlinkCounter -gt 3) {
-                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicate@odataNextlinkCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
+                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask $($duplicateCounterName): #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
                                     throw 'Error - check the last console output for details'
                                 }
                                 else {
                                     $restartDueToDuplicateNextlinkCounter++
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri is equal to @odata.nextLinkUri"
+                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri is equal to $nextLinkName"
                                     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri: $uri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: @odata.nextLinkUri: $($azAPIRequestConvertedFromJson.'@odata.nextLink')"
+                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: $($nextLinkName): $($nextPage.uri)"
                                     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: re-starting (#$($restartDueToDuplicateNextlinkCounter)) '$currentTask'"
                                     $apiCallResultsCollection = [System.Collections.ArrayList]@()
                                     $uri = $initialUri
+                                    if ($null -ne $internalCallInfo) { $internalCallInfo.Pages = 0 }
                                     Start-Sleep -Seconds 10
                                 }
                             }
                             else {
-                                $uri = $azAPIRequestConvertedFromJson.'@odata.nextLink'
+                                $uri = $nextPage.uri
                                 $notTryCounter = $true
                             }
-                            debugAzAPICall -debugMessage "@oData.nextLink: $Uri"
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
-                        elseif ($azAPIRequestConvertedFromJson.properties.nextLink) {
-                            $isMore = $true
-                            if ($uri -eq $azAPIRequestConvertedFromJson.properties.nextLink) {
-                                if ($restartDueToDuplicateNextlinkCounter -gt 3) {
-                                    Logging -preventWriteOutput $true -logMessage " [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask restartDueToDuplicateNextlinkCounter: #$($restartDueToDuplicateNextlinkCounter) - Please report this error/exit"
-                                    throw 'Error - check the last console output for details'
+                        elseif ($nextPage.kind -eq 'storageNextMarker') {
+                            #Storage XML listings: continue with the marker until NextMarker is empty
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
+                            if ($nextPage.isDuplicate) {
+                                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - Storage NextMarker repeats the current marker - the listing cannot be completed - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                    setCallInfo -outcome 'Failed' -reason 'Storage NextMarker repeats the current marker - the listing cannot be completed'
+                                    break
                                 }
                                 else {
-                                    $restartDueToDuplicateNextlinkCounter++
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri is equal to nextLinkUri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: uri: $uri"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: nextLinkUri: $($azAPIRequestConvertedFromJson.properties.nextLink)"
-                                    Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] nextLinkLog: re-starting (#$($restartDueToDuplicateNextlinkCounter)) '$currentTask'"
-                                    $apiCallResultsCollection = [System.Collections.ArrayList]@()
-                                    $uri = $initialUri
-                                    Start-Sleep -Seconds 10
+                                    throw 'Error - check the last console output for details'
                                 }
                             }
-                            else {
-                                $uri = $azAPIRequestConvertedFromJson.properties.nextLink
-                                $notTryCounter = $true
-                            }
-                            debugAzAPICall -debugMessage "nextLink: $Uri"
-                        }
-                        elseif ($storageResponseXML.EnumerationResults.NextMarker) {
-                            debugAzAPICall -debugMessage "NextMarker found: $($storageResponseXML.EnumerationResults.NextMarker)"
+                            $isMore = $true
+                            $uri = $nextPage.uri
+                            $notTryCounter = $true
                         }
                         else {
-                            debugAzAPICall -debugMessage 'NextLink/skipToken/NextMarker: none'
+                            debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
                     }
                 }
@@ -677,6 +795,7 @@
                     else {
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterConnectionRelatedError) 'connectionRelatedError' occurred '$connectionRelatedErrorPhrase' (tried $($tryCounterConnectionRelatedError - 1) times) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
                         if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                            setCallInfo -outcome 'Failed' -reason "'connectionRelatedError' occurred (tried $($tryCounterConnectionRelatedError - 1) times): $connectionRelatedErrorPhrase"
                             break
                         }
                         else {
@@ -690,6 +809,13 @@
                     $maxtryUnexpectedError = 6
                     if ($tryCounterUnexpectedError -lt ($maxtryUnexpectedError + 1)) {
                         $sleepSecUnexpectedError = @(1, 1, 2, 4, 8, 16, 32, 64, 128)[$tryCounterUnexpectedError]
+                        #a wait the server asks for (Retry-After) is honoured; like any other single wait, capped at maxWaitSeconds
+                        if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSecUnexpectedError) {
+                            $sleepSecUnexpectedError = [double]$retryAfterSeconds
+                        }
+                        if ($throttleSettings.maxWaitSeconds -gt 0) {
+                            $sleepSecUnexpectedError = [Math]::Min([double]$sleepSecUnexpectedError, [double]$throttleSettings.maxWaitSeconds)
+                        }
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) 'unexpectedError' occurred (trying $maxtryUnexpectedError times); sleep $sleepSecUnexpectedError seconds"
                         Logging -preventWriteOutput $true -logMessage $catchResult
                         Start-Sleep -Seconds $sleepSecUnexpectedError
@@ -697,6 +823,7 @@
                     else {
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) 'unexpectedError' occurred (tried $($tryCounterUnexpectedError - 1) times) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
                         if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                            setCallInfo -outcome 'Failed' -reason "'unexpectedError' occurred (tried $($tryCounterUnexpectedError - 1) times)"
                             break
                         }
                         else {
@@ -711,5 +838,6 @@
         ($actualStatusCode -in 200..204 -and -not $isMore ) -or
         ($Method -eq 'HEAD' -and $actualStatusCode -eq 404)
     )
-    return [PSCustomObject]$apiCallResultsCollection
+    if ($null -ne $internalCallInfo -and -not $internalCallInfo.Outcome) { $internalCallInfo.Outcome = 'Success' }
+    azAPICallUnroll -collection $apiCallResultsCollection
 }
