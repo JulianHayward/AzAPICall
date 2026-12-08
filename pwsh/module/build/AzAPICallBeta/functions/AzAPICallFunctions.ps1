@@ -144,18 +144,26 @@ function AzAPICall {
 
 
     #Set defaults
+    #Invoke-WebRequest accepts 'PUT ' as PUT; the comparisons of the method below do not
+    $method = $method.Trim()
     if (-not $method) { $method = 'GET' }
-    #a request body can be large (up to megabytes for an ingestion or an envelope) and can hold data: log lines and the default
-    #task name carry its first characters and its length only; with debug enabled (DebugAzAPICall) the whole body is logged
-    function shortenBody {
+    #a read: GET, HEAD, an envelope of AzAPICallBatch, or a POST that only reads; everything else is treated as a write
+    function testIsRead {
+        return ($method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration))))
+    }
+    #a request body can be large (up to megabytes for an ingestion or an envelope), and the body of a write can hold secrets (a
+    #password, a key): log lines carry the first characters and the length of a read's body, and only the length of a write's
+    #body; with debug enabled (DebugAzAPICall) the whole body is logged
+    function describeBody {
         param ([string]$text)
+        if (-not (testIsRead)) { return "($($text.Length) characters)" }
         if ($text.Length -gt 200) { return "$($text.Substring(0, 200))... ($($text.Length) characters)" }
         return $text
     }
     if (-not $currentTask) {
         $currentTask = $method + ' ' + $uri
-        if ($body) {
-            $currentTask += ' ' + (shortenBody -text $body)
+        if ($body -and (testIsRead)) {
+            $currentTask += ' ' + (describeBody -text $body)
         }
     }
     if ($validateAccess) { $noPaging = $true }
@@ -258,7 +266,7 @@ function AzAPICall {
         $parsedUri = $null
         if ($uri -notlike 'https://*' -or -not [uri]::TryCreate($uri, [System.UriKind]::Absolute, [ref]$parsedUri)) {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
-            throw "Error - check uri: '$uri'"
+            throw "Error - check uri: '$(azAPICallCleanText -text $uri)'"
         }
         #the default port written out (https://management.azure.com:443/...) is the same uri: removed from the host part, so the
         #error rules, the paging and the read-only checks, which compare uris as text, see it as written without the port
@@ -342,7 +350,8 @@ function AzAPICall {
         $startAPICall = Get-Date
         $rawException = $null
         $saTokenRefreshed = $false
-        $requestParameters = @{ Uri = $uri; Method = $method; Headers = $Header }
+        #Debug: with -Debug (or DebugPreference 'Continue'), Invoke-WebRequest would print the request, including the bearer token
+        $requestParameters = @{ Uri = $uri; Method = $method; Headers = $Header; Debug = $false }
         if ($body) { $requestParameters.Body = $body }
         if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') { $requestParameters.UseBasicParsing = $true }
         if ($timeoutSeconds -gt 0) {
@@ -351,7 +360,9 @@ function AzAPICall {
             $requestParameters.TimeoutSec = $timeoutSeconds
             if ($PSVersionTable.PSVersion -ge [version]'7.4') { $requestParameters.OperationTimeoutSeconds = $timeoutSeconds }
         }
-        $requestIsRead = $method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))
+        $requestIsRead = testIsRead
+        #a redirect is followed for reads only
+        if (-not $requestIsRead) { $requestParameters.MaximumRedirection = 0 }
         try {
             $azAPIRequest = Invoke-WebRequest @requestParameters
             $actualStatusCode = $azAPIRequest.StatusCode
@@ -398,7 +409,8 @@ function AzAPICall {
                 catch {
                     $catchResult = $catchResultPlain
                     $tryCounterUnexpectedError++
-                    if ($targetEndpoint -eq 'Storage' -and $catchResult -like '*InvalidAuthenticationInfoServer*The token is expired.') {
+                    #PowerShell 7.4 and later keep the XML tags of the error body, earlier versions remove them: match the texts only
+                    if ($targetEndpoint -eq 'Storage' -and $catchResult -like '*InvalidAuthenticationInfo*' -and $catchResult -like '*The token is expired*') {
                         $retryState.TokenRefresh++
                         if ($retryState.TokenRefresh -gt $throttleSettings.maxTokenRefresh) {
                             Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
@@ -450,6 +462,10 @@ function AzAPICall {
                     }
                     elseif ($validateAccess -and $actualStatusCode -eq 403) {
                         #an access test denied with a body that is not JSON (for example a proxy's page): the error handler returns 'failed'
+                        $tryCounterUnexpectedError--
+                    }
+                    elseif (-not $requestIsRead -and $actualStatusCode -in 300..399) {
+                        #a write answered with a redirect (its body is usually a page, not JSON): ends the call below
                         $tryCounterUnexpectedError--
                     }
                     else {
@@ -545,7 +561,7 @@ function AzAPICall {
             $message = "try#$($tryCounter) processing: $($currenttask) uri: '$($uri)'"
 
             if ($body) {
-                $message += " body: '$(if ($doDebugAzAPICall) { $body | Out-String } else { shortenBody -text $body })'"
+                $message += " body: '$(if ($doDebugAzAPICall) { $body | Out-String } else { describeBody -text $body })'"
             }
 
             debugAzAPICall -debugMessage $message
@@ -569,6 +585,18 @@ function AzAPICall {
                         if ($method -eq 'HEAD' -and $actualStatusCode -eq 404) {
                             setCallInfo -outcome 'Success'
                             break
+                        }
+                        #a write answered with a redirect: not followed (see MaximumRedirection above) and not sent again, as the
+                        #answer would be the same
+                        if (-not $requestIsRead -and $actualStatusCode -in 300..399) {
+                            Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$tryCounter; uri:`"$uri`"; answered with a redirect ($actualStatusCode), which is not followed for $method - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                setCallInfo -outcome 'Failed' -reason "answered with a redirect ($actualStatusCode), which is not followed for $method"
+                                break
+                            }
+                            else {
+                                throw 'Error - check the last console output for details'
+                            }
                         }
 
                         $function:AzAPICallErrorHandler = $AzAPICallConfiguration['AzAPICallRuleSet'].AzAPICallErrorHandler
@@ -752,8 +780,8 @@ function AzAPICall {
                     if ($null -ne $internalCallInfo) { $internalCallInfo.Pages++ }
 
                     $isMore = $false
-                    #a PUT, PATCH or DELETE has no next page: following a link in its answer would send the write to that address
-                    if (-not $noPaging -and $method -notin @('PUT', 'PATCH', 'DELETE')) {
+                    #a PUT, PATCH or DELETE has no next page
+                    if (-not $noPaging -and $method -in @('GET', 'HEAD', 'POST')) {
                         $nextPageSplat = @{
                             content            = $azAPIRequestConvertedFromJson
                             uri                = $uri
@@ -778,13 +806,25 @@ function AzAPICall {
                                 }
                             }
                             if ($null -ne $nextPage.body) {
-                                debugAzAPICall -debugMessage "`$body: $(if ($doDebugAzAPICall) { $nextPage.body } else { shortenBody -text $nextPage.body })"
+                                debugAzAPICall -debugMessage "`$body: $(if ($doDebugAzAPICall) { $nextPage.body } else { describeBody -text $nextPage.body })"
                                 $body = $nextPage.body
                             }
                             $notTryCounter = $true
                             debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
                         elseif ($nextPage.kind -in @('nextLink', 'odataNextLink', 'propertiesNextLink')) {
+                            #a link is followed only if it stays on the service of the request
+                            $nextLinkIssue = azAPICallGetNextLinkIssue -uri $uri -nextUri $nextPage.uri -method $method -AzAPICallConfiguration $AzAPICallConfiguration
+                            if ($nextLinkIssue) {
+                                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - next page link not followed: $nextLinkIssue; uri:`"$uri`" - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                    setCallInfo -outcome 'Failed' -reason "next page link not followed: $nextLinkIssue"
+                                    break
+                                }
+                                else {
+                                    throw 'Error - check the last console output for details'
+                                }
+                            }
                             $isMore = $true
                             if ($nextPage.isDuplicate) {
                                 $duplicateCounterName = @{ nextLink = 'restartDueToDuplicateNextlinkCounter'; odataNextLink = 'restartDueToDuplicate@odataNextlinkCounter'; propertiesNextLink = 'restartDueToDuplicateNextlinkCounter' }[$nextPage.kind]
@@ -1119,20 +1159,21 @@ function AzAPICallBatch {
         #the result is indexed by id: an [int] index on an ordered dictionary selects by position, not by key
         if ($fields['id'] -isnot [string]) { throw "Error - AzAPICallBatch: $requestLabel has an id of type [$($fields['id'].GetType().Name)]; ids must be strings (the result is indexed by id)" }
         $id = [string]$fields['id']
-        if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$id'" }
+        $idText = azAPICallCleanText -text $id
+        if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$idText'" }
         $parsedUri = $null
-        if ([string]$fields['uri'] -notlike 'https://*' -or -not [uri]::TryCreate([string]$fields['uri'], [System.UriKind]::Absolute, [ref]$parsedUri)) { throw "Error - AzAPICallBatch: request '$id' needs a valid absolute https uri (got: '$($fields['uri'])')" }
+        if ([string]$fields['uri'] -notlike 'https://*' -or -not [uri]::TryCreate([string]$fields['uri'], [System.UriKind]::Absolute, [ref]$parsedUri)) { throw "Error - AzAPICallBatch: request '$idText' needs a valid absolute https uri (got: '$(azAPICallCleanText -text $fields['uri'])')" }
         #the default port written out is the same uri: removed from the host part, as AzAPICall does (envelope routing,
         #read-only checks and error rules compare uris as text); $fields is a copy, the caller's request is unchanged
         $fields['uri'] = ([string]$fields['uri']) -replace '^(https://[^/?#:@]+):443(?=[/?#]|$)', '$1'
         #a host AzAPICall does not know would make AzAPICall throw later, after other requests (also writes) ran
         try { $null = azAPICallGetTargetEndpoint -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration }
-        catch { throw "Error - AzAPICallBatch: request '$id' - $($_.Exception.Message)" }
+        catch { throw "Error - AzAPICallBatch: request '$idText' - $($_.Exception.Message)" }
         $itemListenOn = if ($fields['listenOn']) { [string]$fields['listenOn'] } else { 'Value' }
-        if ($itemListenOn -notin $validListenOn) { throw "Error - AzAPICallBatch: request '$id' has an invalid listenOn '$itemListenOn' (valid: $($validListenOn -join ', '))" }
+        if ($itemListenOn -notin $validListenOn) { throw "Error - AzAPICallBatch: request '$idText' has an invalid listenOn '$itemListenOn' (valid: $($validListenOn -join ', '))" }
         $itemUnhandledErrorAction = if ($fields['unhandledErrorAction']) { [string]$fields['unhandledErrorAction'] } else { $unhandledErrorAction }
-        if ($itemUnhandledErrorAction -notin @('Stop', 'Continue', 'ContinueQuiet')) { throw "Error - AzAPICallBatch: request '$id' has an invalid unhandledErrorAction '$itemUnhandledErrorAction'" }
-        $itemMethod = if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' }
+        if ($itemUnhandledErrorAction -notin @('Stop', 'Continue', 'ContinueQuiet')) { throw "Error - AzAPICallBatch: request '$idText' has an invalid unhandledErrorAction '$itemUnhandledErrorAction'" }
+        $itemMethod = if ($fields['method']) { ([string]$fields['method']).Trim().ToUpper() } else { 'GET' }
         $readOnlyPostKind = azAPICallGetReadOnlyPostKind -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration
         $isResourceGraph = $readOnlyPostKind -eq 'ResourceGraph'
         $isGraphReadOnlyPost = [bool]($itemMethod -eq 'POST' -and $fields['body'] -and $readOnlyPostKind -eq 'GraphAction')
@@ -1155,7 +1196,7 @@ function AzAPICallBatch {
                     $bodyIsJson = $false
                 }
             }
-            if (-not $bodyIsJson) { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
+            if (-not $bodyIsJson) { throw "Error - AzAPICallBatch: request '$idText' has a body that is not JSON" }
         }
         if ($itemMethod -ne 'GET' -and -not $isResourceGraph -and -not $isGraphReadOnlyPost -and -not $isArmReadOnlyPost) {
             debugAzAPICallBatch -debugMessage "[$id] $itemMethod is sent once with AzAPICall (only GET, Azure Resource Graph queries and read-only actions travel in envelopes)"
@@ -1535,6 +1576,12 @@ function AzAPICallBatch {
                 return
             }
             if ($nextPage.kind -in @('nextLink', 'odataNextLink', 'propertiesNextLink')) {
+                #as in AzAPICall: a link is followed only if it stays on the service of the request
+                $nextLinkIssue = azAPICallGetNextLinkIssue -uri $workItem.Uri -nextUri $nextPage.uri -method $workItem.Method -AzAPICallConfiguration $AzAPICallConfiguration
+                if ($nextLinkIssue) {
+                    stopOrFail -workItem $workItem -reason "next page link not followed: $nextLinkIssue"
+                    return
+                }
                 if ($nextPage.isDuplicate) {
                     if ($workItem.DuplicateLinkRestarts -gt 3) {
                         stopOrFail -workItem $workItem -reason "the next page link repeats the request (restarted $($workItem.DuplicateLinkRestarts) times)"
@@ -2039,6 +2086,67 @@ function AzAPICallBatch {
 
     return $results
 }
+function azAPICallCleanText {
+    #text for an exception message: one line, without control or invisible characters and pipeline logging commands (see Logging)
+    param (
+        [Parameter()]
+        [string]
+        $text
+    )
+
+    return ($text -replace '\r\n?|[\n\x0B\f\x85\u2028\u2029]', ' ' -replace '[\p{Cc}\p{Cf}-[\t]]' -replace '##(?=(vso)?\[)', '# #' -replace '^(\s*):(?=:)', '$1: ')
+}
+function azAPICallGetNextLinkIssue {
+    #reason why a next page link must not be followed; $null: it can be followed.
+    #A link must stay on the host of the request (Azure Resource Manager: also its regional hosts), for a POST also on its path
+    param (
+        [Parameter(Mandatory)]
+        [string]
+        $uri,
+
+        [Parameter()]
+        [string]
+        $nextUri,
+
+        [Parameter()]
+        [string]
+        $method,
+
+        [Parameter(Mandatory)]
+        [object]
+        $AzAPICallConfiguration
+    )
+
+    $current = [uri]$uri
+    $next = $null
+    if ($nextUri -notlike 'https://*' -or -not [uri]::TryCreate($nextUri, [System.UriKind]::Absolute, [ref]$next) -or $next.UserInfo) {
+        return 'it is not a valid https uri'
+    }
+    $ignoreCase = [System.StringComparison]::OrdinalIgnoreCase
+    if (-not [string]::Equals($next.Authority, $current.Authority, $ignoreCase)) {
+        $armHost = ([string]$AzAPICallConfiguration['azAPIEndpointUrls'].ARM) -replace '^https://'
+        foreach ($authority in $current.Authority, $next.Authority) {
+            if (-not $armHost -or -not ".$authority".EndsWith(".$armHost", $ignoreCase)) {
+                return "it points to another host ('$($next.Authority)')"
+            }
+        }
+    }
+    if ($method -notin @('GET', 'HEAD')) {
+        #AbsoluteUri and AbsolutePath: the uris as they are sent
+        $readOnlyPostKind = azAPICallGetReadOnlyPostKind -uri $current.AbsoluteUri -AzAPICallConfiguration $AzAPICallConfiguration
+        if (-not [string]::Equals($next.AbsolutePath.TrimEnd('/'), $current.AbsolutePath.TrimEnd('/'), $ignoreCase)) {
+            #a query may continue with the same kind of query elsewhere. Not Resource Graph, which continues with a token in the
+            #body and is recognised by the start of its path only
+            if (-not $readOnlyPostKind -or $readOnlyPostKind -eq 'ResourceGraph' -or $readOnlyPostKind -ne (azAPICallGetReadOnlyPostKind -uri $next.AbsoluteUri -AzAPICallConfiguration $AzAPICallConfiguration)) {
+                return "it points to another address, and a $method sent there could change something"
+            }
+        }
+        elseif (-not $readOnlyPostKind -and $next.AbsoluteUri -eq $current.AbsoluteUri) {
+            return "it repeats the request, and the $method would be sent again"
+        }
+    }
+    return $null
+}
 function azAPICallGetNextPage {
     #detects how a successful response continues; the caller handles duplicates (restart) and follows the result
     #returns @{ kind; uri; body; skipToken; isDuplicate; debugMessage }
@@ -2249,12 +2357,21 @@ function azAPICallGetTargetEndpoint {
     )
 
     $uriSplitted = $uri.split('/')
-    #host and port only: without a path, the text up to the third slash also holds the query or fragment, which must not
-    #decide the endpoint (and so which token is sent), for example 'https://example.org?x=.metrics.monitor.azure.com'
+    #host and port only, without a query or fragment
     $uriSplitted[2] = ($uriSplitted[2] -split '[?#]', 2)[0]
     #the default port written out (ARM uses https://management.azure.com:443/... in some links) is the same host;
     #any other port stays part of the host, which no endpoint matches
     if ($uriSplitted[2] -match '^[^@]+:443$') { $uriSplitted[2] = $uriSplitted[2].Substring(0, $uriSplitted[2].Length - 4) }
+    #the host must be a plain DNS name, the same as [uri] reads it: keep this check before any endpoint is matched
+    $parsedUri = $null
+    $hostAsSent = $null
+    if ([uri]::TryCreate($uri, [System.UriKind]::Absolute, [ref]$parsedUri) -and $parsedUri.HostNameType -eq [System.UriHostNameType]::Dns -and -not $parsedUri.UserInfo) {
+        $hostAsSent = "$($parsedUri.IdnHost)$(if (-not $parsedUri.IsDefaultPort) { ":$($parsedUri.Port)" })"
+    }
+    if (-not [string]::Equals($uriSplitted[2], $hostAsSent, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint (the host is not a plain host name): '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
+        throw (azAPICallCleanText -text "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'")
+    }
     if ($AzAPICallConfiguration['azAPIEndpointUrls'].Storage.where({ -not [string]::IsNullOrWhiteSpace($_) -and [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($_))" })) {
         return 'Storage'
     }
@@ -2278,15 +2395,15 @@ function azAPICallGetTargetEndpoint {
             if (($AzApiCallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].ARM).replace('https://', '')))) {
                 return ($AzApiCallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].ARM).replace('https://', '')))
             }
-            throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+            throw (azAPICallCleanText -text "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'")
         }
         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
         Logging -preventWriteOutput $true -logMessage "!c712e5a2 Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
-        throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+        throw (azAPICallCleanText -text "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'")
     }
     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
     Logging -preventWriteOutput $true -logMessage "!ab981d8f Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
-    throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+    throw (azAPICallCleanText -text "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'")
 }
 function azAPICallGetThrottleScope {
     #quota scope of a request: requests on the same scope share a throttle cool-down
@@ -3422,8 +3539,9 @@ function createBearerToken {
                     throw "Error - OIDC - Unknown codeRunPlatform '$CodeRunPlatform'"
                 }
 
+                #Debug: with -Debug (or DebugPreference 'Continue'), Invoke-RestMethod would print the tokens
                 try {
-                    $bearerToken = Invoke-RestMethod $loginUri -Method POST -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop
+                    $bearerToken = Invoke-RestMethod $loginUri -Method POST -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop -Debug:$false
                 }
                 catch {
                     Logging -preventWriteOutput $true -logMessage " -ERROR: OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'" -logMessageWriteMethod 'Error'
@@ -3448,7 +3566,7 @@ function createBearerToken {
 
                         $audience = ($AzApiCallConfiguration['azAPIEndpointUrls']).TokenExchangeAudience
                         $url = '{0}&audience={1}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_URL, $audience
-                        $gitHubJWT = Invoke-RestMethod $url -Headers @{Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) }
+                        $gitHubJWT = Invoke-RestMethod $url -Headers @{Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } -Debug:$false
 
                         $createBearerTokenFromLoginEndPointSplat = @{
                             'TokenRequestEndPoint'   = $tokenRequestEndPoint
@@ -3497,6 +3615,7 @@ function createBearerToken {
                             }
                             'ContentType' = 'application/json'
                             'ErrorAction' = 'Stop'
+                            'Debug'       = $false
                         }
 
                         try {
@@ -3603,6 +3722,8 @@ function getAzAPICallInternalFunctions {
     $internalFunctionNames = @(
         'azAPICallUnroll'
         'azAPICallAddResponseToCollection'
+        'azAPICallCleanText'
+        'azAPICallGetNextLinkIssue'
         'azAPICallGetNextPage'
         'azAPICallGetReadOnlyPostKind'
         'azAPICallGetRetryAfterSeconds'
@@ -3963,6 +4084,10 @@ function Logging {
     if (-not $logMessageWriteMethod -or ($preventWriteOutput -and $logMessageWriteMethod -eq 'Output')) {
         $logMessageWriteMethod = 'Warning'
     }
+
+    #clean the message: no control or invisible characters, no pipeline logging commands, further lines indented
+    #(the same rules as azAPICallCleanText, here in full: a runspace may have the text of this function only)
+    $logMessage = $logMessage -replace '\r\n?|[\n\x0B\f\x85\u2028\u2029]', "`n" -replace '[\p{Cc}\p{Cf}-[\t\n]]' -replace '##(?=(vso)?\[)', '# #' -replace '(?m)^(\s*):(?=:)', '$1: ' -replace '\n', "`n    "
 
     switch ($logMessageWriteMethod) {
         'Debug' { Write-Debug $logMessage }
