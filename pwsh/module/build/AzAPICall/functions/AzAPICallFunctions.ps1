@@ -188,6 +188,15 @@ function AzAPICall {
             $requestSettings[$requestSettingKey] = $AzAPICallConfiguration['requestSettings'][$requestSettingKey]
         }
     }
+    #whole seconds, rounded up (0 would mean no timeout); 2147483 is the longest timeout .NET accepts
+    $timeoutSeconds = 0
+    if (-not [string]::IsNullOrWhiteSpace($requestSettings.timeoutSeconds)) {
+        $timeoutValue = 0.0
+        if ($requestSettings.timeoutSeconds -is [bool] -or -not [double]::TryParse("$($requestSettings.timeoutSeconds)", [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$timeoutValue) -or -not ($timeoutValue -le 2147483)) {
+            throw "Error - requestSettings.timeoutSeconds must be a number of seconds up to 2147483 (0: no timeout), not '$($requestSettings.timeoutSeconds)'"
+        }
+        if ($timeoutValue -gt 0) { $timeoutSeconds = [int][Math]::Ceiling($timeoutValue) }
+    }
     #shared cool-downs (quota scope -> UTC ticks); $null for configurations created before 2.0.0
     $throttleState = $AzAPICallConfiguration['throttleState']
     #retry budgets for this invocation; a hashtable so the error handler (child scope) can update it
@@ -336,11 +345,11 @@ function AzAPICall {
         $requestParameters = @{ Uri = $uri; Method = $method; Headers = $Header }
         if ($body) { $requestParameters.Body = $body }
         if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') { $requestParameters.UseBasicParsing = $true }
-        if ($requestSettings.timeoutSeconds -gt 0) {
+        if ($timeoutSeconds -gt 0) {
             #TimeoutSec ends a request whose answer does not start (until the response headers); OperationTimeoutSeconds
             #(PowerShell 7.4 and later) ends one whose answer stalls on the way. Both are needed.
-            $requestParameters.TimeoutSec = [int]$requestSettings.timeoutSeconds
-            if ($PSVersionTable.PSVersion -ge [version]'7.4') { $requestParameters.OperationTimeoutSeconds = [int]$requestSettings.timeoutSeconds }
+            $requestParameters.TimeoutSec = $timeoutSeconds
+            if ($PSVersionTable.PSVersion -ge [version]'7.4') { $requestParameters.OperationTimeoutSeconds = $timeoutSeconds }
         }
         $requestIsRead = $method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))
         try {
@@ -439,6 +448,10 @@ function AzAPICall {
                         #throttle rule matches on the status alone, so it waits (Retry-After, shared cool-down) as for a JSON body
                         $tryCounterUnexpectedError--
                     }
+                    elseif ($validateAccess -and $actualStatusCode -eq 403) {
+                        #an access test denied with a body that is not JSON (for example a proxy's page): the error handler returns 'failed'
+                        $tryCounterUnexpectedError--
+                    }
                     else {
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) $($rawException)"
                         $unexpectedError = $true
@@ -447,6 +460,8 @@ function AzAPICall {
             }
 
         }
+        #a write answered with any 2xx was accepted (for example 207): sent again, it would run twice
+        $requestSucceeded = $actualStatusCode -in 200..204 -or (-not $requestIsRead -and $actualStatusCode -in 205..299)
         $endAPICall = Get-Date
         $durationAPICall = New-TimeSpan -Start $startAPICall -End $endAPICall
 
@@ -466,7 +481,7 @@ function AzAPICall {
             #internal (AzAPICallBatch): last status, attempts and error body of this call
             $internalCallInfo.StatusCode = $actualStatusCode
             $internalCallInfo.Tries = $tryCounter
-            $internalCallInfo.ErrorBody = $(if ($actualStatusCode -in 200..204) { $null } else { $catchResult })
+            $internalCallInfo.ErrorBody = $(if ($requestSucceeded) { $null } else { $catchResult })
         }
         $null = $AzApiCallConfiguration['arrayAPICallTracking'].Add([PSCustomObject]@{
                 CurrentTask                          = $currentTask
@@ -507,7 +522,10 @@ function AzAPICall {
         if ($noHttpResponse -and -not $requestIsRead) {
             #HttpRequestError exists on .NET 8 and later (PowerShell 7.4); without it nothing is known, and the write is not sent again
             #(the English text is what older .NET versions offer for a name that was not resolved)
-            $neverSent = "$($rawException.Exception.HttpRequestError)" -in @('NameResolutionError', 'ConnectionError', 'SecureConnectionError', 'ProxyTunnelError') -or $rawException.ToString() -eq 'No such host is known.'
+            #the exception must be about this request: after a redirect, it is about the next one, and this one was received
+            $failedRequest = $rawException.TargetObject
+            $isThisRequest = $failedRequest -isnot [System.Net.Http.HttpRequestMessage] -or ("$($failedRequest.Method)" -eq $method -and $failedRequest.RequestUri -eq [uri]$uri)
+            $neverSent = $isThisRequest -and ("$($rawException.Exception.HttpRequestError)" -in @('NameResolutionError', 'ConnectionError', 'SecureConnectionError', 'ProxyTunnelError') -or $rawException.ToString() -eq 'No such host is known.')
             if (-not $neverSent) {
                 Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$tryCounter; uri:`"$uri`"; no HTTP response ($rawException) - $method is not sent again: the request may have been executed; check before you repeat it - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
                 if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
@@ -533,7 +551,7 @@ function AzAPICall {
             debugAzAPICall -debugMessage $message
             if ($unexpectedError -eq $false -and $connectionRelatedError -eq $false) {
                 debugAzAPICall -debugMessage 'unexpectedError: false'
-                if ($actualStatusCode -notin 200..204) {
+                if (-not $requestSucceeded) {
                     #if the token has exired it would only return statuscode 401 (ExpiredAuthenticationToken) and not the actual statuscode
                     #an exception without an HTTP response has no status to return: it goes to the error rules (retried, then per unhandledErrorAction)
                     if ($listenOn -eq 'StatusCode' -and $actualStatusCode -is [int] -and ($actualStatusCode -ne 401 -and $catchResult.error.code -ne 'ExpiredAuthenticationToken')) {
@@ -734,7 +752,8 @@ function AzAPICall {
                     if ($null -ne $internalCallInfo) { $internalCallInfo.Pages++ }
 
                     $isMore = $false
-                    if (-not $noPaging) {
+                    #a PUT, PATCH or DELETE has no next page: following a link in its answer would send the write to that address
+                    if (-not $noPaging -and $method -notin @('PUT', 'PATCH', 'DELETE')) {
                         $nextPageSplat = @{
                             content            = $azAPIRequestConvertedFromJson
                             uri                = $uri
@@ -870,7 +889,7 @@ function AzAPICall {
         }
     }
     until(
-        ($actualStatusCode -in 200..204 -and -not $isMore ) -or
+        ($requestSucceeded -and -not $isMore ) -or
         ($Method -eq 'HEAD' -and $actualStatusCode -eq 404)
     )
     if ($null -ne $internalCallInfo -and -not $internalCallInfo.Outcome) { $internalCallInfo.Outcome = 'Success' }
@@ -1170,6 +1189,7 @@ function AzAPICallBatch {
             DuplicateLinkRestarts = 0
             ForceSingle           = $false
             NotBeforeTicks        = [long]0
+            FirstThrottledRound   = 0
             RetryState            = @{ AuthorizationFailed = 0; TokenRefresh = 0; Throttle = 0; ThrottleWaitSeconds = 0.0 }
             Done                  = $false
         }
@@ -1311,7 +1331,7 @@ function AzAPICallBatch {
         $itemResult = $results[$workItem.Id]
         if ($null -ne $callInfo.StatusCode) { $itemResult.StatusCode = $callInfo.StatusCode }
         #as in the envelope route: an error object whenever the last answer was not a success, or the request did not succeed
-        $lastAnswerFailed = $null -ne $callInfo.StatusCode -and $callInfo.StatusCode -notin 200..204
+        $lastAnswerFailed = $null -ne $callInfo.StatusCode -and $callInfo.StatusCode -notin 200..204 -and -not ($callInfo.Outcome -eq 'Success' -and $callInfo.StatusCode -in 205..299)
         if ($callInfo.ErrorBody -or $callInfo.Reason -or $lastAnswerFailed -or $callInfo.Outcome -in @('Failed', 'Skipped', 'Returned')) {
             setItemError -workItem $workItem -statusCode $callInfo.StatusCode -errorBody $callInfo.ErrorBody -message $callInfo.Reason
         }
@@ -1427,6 +1447,24 @@ function AzAPICallBatch {
         return $headerTable
     }
 
+    function shareThrottleBudget {
+        #a request used up its throttle budget, and no request on its quota succeeded while it waited: the other requests on this
+        #quota waited just as long (for the quota, unsent), so they take over the used budget. Each is sent once more; throttled
+        #again, it ends at once. Otherwise every envelope would start the whole wait anew, one after the other
+        param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][string]$endpoint)
+        if (-not $useSharedCooldown) { return }
+        $throttleScope = azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint $endpoint
+        #once per round and quota is enough (and looking through all requests for each one would take long)
+        if ([int]$scopeSuccessRound[$throttleScope] -ge $workItem.FirstThrottledRound -or $scopeBudgetSharedRound[$throttleScope] -eq $round) { return }
+        $scopeBudgetSharedRound[$throttleScope] = $round
+        foreach ($otherItem in $workItems) {
+            if ($otherItem.Done -or $otherItem -eq $workItem -or (getRouteEndpoint -route (getRoute -workItem $otherItem)) -ne $endpoint) { continue }
+            if ((azAPICallGetThrottleScope -Uri $otherItem.Uri -Method $otherItem.Method -TargetEndpoint $endpoint) -ne $throttleScope) { continue }
+            $otherItem.RetryState.Throttle = [Math]::Max($otherItem.RetryState.Throttle, $workItem.RetryState.Throttle)
+            $otherItem.RetryState.ThrottleWaitSeconds = [Math]::Max($otherItem.RetryState.ThrottleWaitSeconds, $workItem.RetryState.ThrottleWaitSeconds)
+        }
+    }
+
     function processItemResponse {
         #one item of a $batch response, handled like AzAPICall handles one response
         param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][int]$status, $headers, $body, [Parameter(Mandatory)][string]$endpoint)
@@ -1441,6 +1479,11 @@ function AzAPICallBatch {
             $workItem.RetryState.TokenRefresh = 0
             $workItem.RetryState.Throttle = 0
             $workItem.RetryState.ThrottleWaitSeconds = 0.0
+            $workItem.FirstThrottledRound = 0
+            $tokenRefreshCount[$endpoint] = 0
+            if ($useSharedCooldown) {
+                $scopeSuccessRound[(azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint $endpoint)] = $round
+            }
             if ($workItem.IsResourceGraph -and $useSharedCooldown) {
                 #Azure Resource Graph quota used up: wait for its reset instead of sending queries that would be throttled
                 $quotaHeaders = convertHeaders -headers $headers
@@ -1535,8 +1578,8 @@ function AzAPICallBatch {
         }
         setItemError -workItem $workItem -statusCode $status -errorBody $catchResult
 
-        #throttling (429, 529) with a body that is not JSON goes to the error handler, as in AzAPICall
-        if ($nonJsonError -and $status -ne 429 -and $status -ne 529) {
+        #throttling (429, 529) and a denied access test (403) with a body that is not JSON go to the error handler, as in AzAPICall
+        if ($nonJsonError -and $status -ne 429 -and $status -ne 529 -and -not ($workItem.ValidateAccess -and $status -eq 403)) {
             #as AzAPICall's unexpected-error path: up to 6 retries after 1, 1, 2, 4, 8, 16 seconds
             $workItem.UnexpectedErrorCount++
             if ($workItem.UnexpectedErrorCount -lt 7) {
@@ -1593,11 +1636,14 @@ function AzAPICallBatch {
             if ($handlerResponse.throttled -or $status -eq 429) {
                 $workItem.RetryState.Throttle++
                 $workItem.RetryState.ThrottleWaitSeconds += $waitSeconds
+                if ($workItem.FirstThrottledRound -eq 0) { $workItem.FirstThrottledRound = $round }
                 if ($throttleSettings.maxThrottleRetries -gt 0 -and $workItem.RetryState.Throttle -gt $throttleSettings.maxThrottleRetries) {
+                    shareThrottleBudget -workItem $workItem -endpoint $endpoint
                     stopOrFail -workItem $workItem -reason "throttle budget exhausted (maxThrottleRetries $($throttleSettings.maxThrottleRetries) reached)"
                     return
                 }
                 if ($throttleSettings.maxThrottleWaitSeconds -gt 0 -and $workItem.RetryState.ThrottleWaitSeconds -gt $throttleSettings.maxThrottleWaitSeconds) {
+                    shareThrottleBudget -workItem $workItem -endpoint $endpoint
                     stopOrFail -workItem $workItem -reason "throttle budget exhausted (cumulative throttle wait would exceed maxThrottleWaitSeconds $($throttleSettings.maxThrottleWaitSeconds))"
                     return
                 }
@@ -1617,8 +1663,13 @@ function AzAPICallBatch {
                 stopOrFail -workItem $workItem -reason "token refresh budget exhausted ($tokenRefreshLimit refreshes, $endpoint)"
                 return
             }
-            $null = $tokenRefreshEndpoints.Add($endpoint)
+            if ([int]$tokenRefreshCount[$endpoint] -ge $tokenRefreshLimit) {
+                #the budget counts for the endpoint: the requests of other envelopes were sent with the same rejected tokens
+                stopOrFail -workItem $workItem -reason "token refresh budget exhausted ($tokenRefreshLimit refreshes, $endpoint; no request succeeded since)"
+                return
+            }
             $workItem.NotBeforeTicks = $nowTicks + [long]([double]$handlerResponse.retryAfterSeconds * [TimeSpan]::TicksPerSecond)
+            $tokenRefreshNotBefore[$endpoint] = [Math]::Max([long]$tokenRefreshNotBefore[$endpoint], $workItem.NotBeforeTicks)
             return
         }
         if ($action -eq 'return') {
@@ -1894,7 +1945,10 @@ function AzAPICallBatch {
     #endregion helpers
 
     #region scheduler: rounds until every request is done
-    $tokenRefreshEndpoints = [System.Collections.Generic.HashSet[string]]::new()
+    $tokenRefreshNotBefore = @{}    #endpoint -> UTC ticks: its token was rejected; requested again, and its requests sent, from then on
+    $tokenRefreshCount = @{}        #endpoint -> token requests since the last success
+    $scopeSuccessRound = @{}        #quota scope -> round of the last success
+    $scopeBudgetSharedRound = @{}   #quota scope -> round in which its used-up throttle budget was last passed on
     $round = 0
     while ($true) {
         $pending = @($workItems | Where-Object { -not $_.Done })
@@ -1911,6 +1965,9 @@ function AzAPICallBatch {
                 $throttleScope = azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint $itemEndpoint
                 $waitMilliseconds = [Math]::Max($waitMilliseconds, (azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope $throttleScope))
             }
+            if ($itemEndpoint -and $tokenRefreshNotBefore.ContainsKey($itemEndpoint)) {
+                $waitMilliseconds = [Math]::Max($waitMilliseconds, [Math]::Ceiling(($tokenRefreshNotBefore[$itemEndpoint] - $nowTicks) / [TimeSpan]::TicksPerMillisecond))
+            }
             if ($waitMilliseconds -le 0) { $null = $ready.Add($workItem) }
             elseif ($waitMilliseconds -lt $earliestWaitMilliseconds) { $earliestWaitMilliseconds = $waitMilliseconds }
         }
@@ -1922,11 +1979,13 @@ function AzAPICallBatch {
         }
 
         $round++
-        foreach ($endpoint in $tokenRefreshEndpoints) {
+        foreach ($endpoint in @($tokenRefreshNotBefore.Keys)) {
+            if ($tokenRefreshNotBefore[$endpoint] -gt $nowTicks) { continue }
             Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $currentTask - requesting new bearer token ($endpoint)"
             $null = createBearerToken -targetEndPoint $endpoint -AzAPICallConfiguration $AzAPICallConfiguration
+            $tokenRefreshCount[$endpoint] = [int]$tokenRefreshCount[$endpoint] + 1
+            $tokenRefreshNotBefore.Remove($endpoint)
         }
-        $tokenRefreshEndpoints.Clear()
 
         foreach ($routeGroup in @($ready | Group-Object -Property { getRoute -workItem $_ })) {
             $groupItems = @($routeGroup.Group)
@@ -1955,8 +2014,8 @@ function AzAPICallBatch {
             for ($offset = 0; $offset -lt $groupItems.Count; $offset += $chunkSize) {
                 $chunk = @($groupItems[$offset..([Math]::Min($offset + $chunkSize, $groupItems.Count) - 1)])
                 #an earlier envelope of this round may have changed what is ready:
-                #- its token was rejected: the remaining requests wait for the next round, which requests the token first
-                if ($tokenRefreshEndpoints.Contains($routeEndpoint)) { break }
+                #- its token was rejected: the remaining requests wait, too, until it is requested again
+                if ($tokenRefreshNotBefore.ContainsKey($routeEndpoint)) { break }
                 #- a quota is cooling down (throttled, or the Azure Resource Graph quota is used up): its requests wait for a later
                 #  round instead of being sent into it; requests on other quotas are sent
                 if ($useSharedCooldown) {
@@ -2471,7 +2530,8 @@ function AzAPICallErrorHandler {
             return $response
         }
         if (-not $catchResult.error.code) {
-            #no HTTP response, or a 503/504 without an error code (a gateway's answer; 500 and 502 were retried by the rule above):
+            #a time-out or a cut-off answer, or a 503/504 without an error code (500 and 502 were retried by the rule above; a closed
+            #connection and a body that is not JSON never come here, AzAPICall retries them itself as 'unexpectedError'):
             #this may be transient, so it is tried again twice before the scope is given up as too large
             if (($null -eq $actualStatusCode -or $actualStatusCode -ge 500) -and $tryCounter -lt 3) {
                 $sleepSeconds = @(3, 7, 12)[$tryCounter]
