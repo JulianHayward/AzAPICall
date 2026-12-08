@@ -28,6 +28,7 @@ What changed since 1.4.2: [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2
     - [Page sizes and pagination](#page-sizes-and-pagination)
     - [Partial results on errors](#partial-results-on-errors)
     - [Throttling and retries](#throttling-and-retries)
+    - [Rules for scripts that write](#rules-for-scripts-that-write)
     - [Request timeout](#request-timeout)
     - [AzAPICall Tracking](#azapicall-tracking)
   - [Runtime environment](#runtime-environment)
@@ -115,8 +116,8 @@ createBearerToken example:
 
 ```POWERSHELL
 $azAPICallConf = initAzAPICall
-createBearerToken -AzAPICallConfiguration $azapicallconf -targetEndPoint 'Storage'
-Write-Host 'here is the token:' $azAPICallConf['htBearerAccessToken'].Storage
+createBearerToken -AzAPICallConfiguration $azAPICallConf -targetEndPoint 'Storage'
+$token = $azAPICallConf['htBearerAccessToken'].Storage # a secret: do not write it to the output or a log
 ```
 
 ## AzAPICallBatch
@@ -253,7 +254,7 @@ foreach ($partial in $partialResults) {
 | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
 | [Microsoft Graph](https://docs.microsoft.com/en-us/graph/api/overview?view=graph-rest-1.0)                               | `https://graph.microsoft.com`                                                                                | `$azAPICallConf['azAPIEndpointUrls'].MicrosoftGraph`                                                        |
 | [ARM (Azure Resource Management)](https://docs.microsoft.com/en-us/rest/api/resources/)                                  | `https://management.azure.com`<br>(or regional: `https://westus.management.azure.com`)                       | `$azAPICallConf['azAPIEndpointUrls'].ARM`<br>(or regional: `$azAPICallConf['azAPIEndpointUrls'].ARMwestus`) |
-| [Azure Key Vault](https://docs.microsoft.com/en-us/rest/api/keyvault/)                                                   | `https://vault.azure.net`                                                                                    | `$azAPICallConf['azAPIEndpointUrls'].KeyVault`                                                              |
+| [Azure Key Vault](https://docs.microsoft.com/en-us/rest/api/keyvault/)                                                   | Token only: requests to a vault are not supported yet (see below)                                            | `$azAPICallConf['azAPIEndpointUrls'].KeyVault`                                                              |
 | [Log Analytics](https://docs.microsoft.com/en-us/rest/api/loganalytics/)                                                 | `https://api.loganalytics.io/v1`                                                                             | `$azAPICallConf['azAPIEndpointUrls'].LogAnalytics`                                                          |
 | [Storage (blob)](https://learn.microsoft.com/en-us/rest/api/storageservices/)                                            | `https://<storageAccountName>.blob.core.windows.net` / `https://<storageAccountName>.blob.storage.azure.net` | https://_storageAccountName_.blob.core.windows.net /  https://_storageAccountName_.blob.storage.azure.net   |
 | [Monitor (ingest)](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/logs-ingestion-api-overview#rest-api-call) | `https://<dce-endpoint>.ingest.monitor.azure.com` | Suffix: `$azAPICallConf['azAPIEndpointUrls'].MonitorIngest` (AzureCloud, AzureUSGovernment, AzureChinaCloud; missing in other clouds) |
@@ -262,7 +263,7 @@ foreach ($partial in $partialResults) {
 
 **Endpoint capabilities and limitations:**
 
-- **Key Vault:** The table's `https://vault.azure.net` value is the authentication audience, not a vault-specific request URL. Data-plane requests use `https://<vault-name>.vault.azure.net/...`. The current module does not recognize those vault-specific hosts, so Key Vault data-plane routing is not currently supported despite the configured audience.
+- **Key Vault:** `$azAPICallConf['azAPIEndpointUrls'].KeyVault` (`https://vault.azure.net`) is the authentication audience, not a vault-specific request URL. Data-plane requests use `https://<vault-name>.vault.azure.net/...`. The current module does not recognize those vault-specific hosts, so Key Vault data-plane routing is not currently supported despite the configured audience.
 - **Storage:** Use `-listenOn Content` for XML response text or `-listenOn Raw` for the web response. The default `Value` mode does not extract Storage XML entries. XML listings are paged with `NextMarker` (2.1.0 and later): AzAPICall follows the marker until it is empty, and `-listenOn Content` then returns one XML string per page (an array when there is more than one page). Pass `-noPaging` to get the first page only, for example when your own code follows `NextMarker`.
 - **Kusto (Azure Data Explorer):** Requests to `https://<cluster>.<region>.kusto.windows.net/...` are recognized. The module derives the token audience from the cluster URL. When calling `createBearerToken` directly, supply `-targetEndPoint Kusto -TargetCluster 'https://<cluster>.<region>.kusto.windows.net'`. Host matching is currently hardcoded to `.kusto.windows.net`; other cloud suffixes are not supported automatically.
 - **Monitor ingestion:** Use the full ingestion endpoint supplied by Azure, with the configured `.MonitorIngest` suffix for the current cloud. Endpoint configuration does not imply that every service supports the same pagination or response format.
@@ -532,7 +533,7 @@ Your contribution is welcome.
 
 See the [contribution guide](CONTRIBUTING.md) for the development layout, how stable and beta builds work, validation steps, and pull-request guidance.
 
-Found a bug? Please open an issue; the template asks for what helps. A suspected security vulnerability (for example a token sent to the wrong host) should be reported privately instead: see the [security policy](SECURITY.md).
+Found a bug? Please open an issue; the template asks for what helps. A suspected security vulnerability should be reported privately instead: see the [security policy](SECURITY.md).
 
 Thanks to the awesome contributors:
 

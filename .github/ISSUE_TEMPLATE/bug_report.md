@@ -7,7 +7,7 @@ assignees: ''
 
 ---
 
-<!-- Suspected security vulnerability (for example a token sent to the wrong host or written to the output)? Please don't open
+<!-- Suspected security vulnerability? Please don't open
 an issue - report it privately: SECURITY.md -->
 
 **AzAPICall version**
