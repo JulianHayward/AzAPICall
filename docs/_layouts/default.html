@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ page.title }} · AzAPICall documentation</title>
+<meta name="description" content="Documentation of AzAPICall, a PowerShell module for calling Azure APIs">
+<script>
+  // before the first paint, so that the page does not flash in the wrong theme
+  (() => { let t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; try { t = localStorage.getItem('azapicall-theme') || t; } catch { } document.documentElement.dataset.theme = t; })();
+</script>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <button id="menu" type="button" aria-label="Menu" aria-controls="nav" aria-expanded="false"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h16v1.4H2zm0 5.3h16v1.4H2zm0 5.3h16V16H2z"/></svg></button>
+  <a class="brand" href="./">AzAPICall <small>Documentation</small></a>
+  <span class="space"></span>
+  <a class="toplink" href="https://github.com/JulianHayward/AzAPICall">GitHub</a>
+  <a class="toplink" href="https://www.powershellgallery.com/packages/AzAPICall">PowerShell Gallery</a>
+  <button id="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2a8 8 0 100 16 8 8 0 000-16zm0 1.2v13.6a6.8 6.8 0 010-13.6z"/></svg></button>
+</header>
+<div class="shell">
+  <nav id="nav" aria-label="Pages">
+    <a href="./">Start</a>
+    <a href="how-it-works.html">How it works</a>
+    <h2>Use it</h2>
+    <a href="azapicall.html">AzAPICall</a>
+    <a href="azapicallbatch.html">AzAPICallBatch</a>
+    <a href="errors-and-retries.html">Errors and retries</a>
+    <a href="scripts-that-write.html">Scripts that write</a>
+    <a href="pipelines-and-tracking.html">Pipelines and tracking</a>
+    <h2>Project</h2>
+    <a href="https://github.com/JulianHayward/AzAPICall/releases">Releases</a>
+    <a href="https://github.com/JulianHayward/AzAPICall/issues">Report a bug</a>
+    <a href="https://github.com/JulianHayward/AzAPICall/blob/main/CONTRIBUTING.md">Contribute</a>
+  </nav>
+  <div class="scroll" tabindex="-1">
+    <main id="content">
+{{ content }}
+    </main>
+    <aside id="toc" aria-label="On this page" hidden><h2>On this page</h2></aside>
+  </div>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

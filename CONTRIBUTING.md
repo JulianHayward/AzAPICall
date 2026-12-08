@@ -1,6 +1,6 @@
 # Contributing to AzAPICall
 
-Contributions to code, documentation, examples, and regression tests are welcome. Review [README.md](README.md) for usage before starting.
+Contributions to code, documentation, examples, and regression tests are welcome. Read the [documentation](https://julianhayward.github.io/AzAPICall/) for usage before starting.
 
 ## Development setup
 
@@ -176,11 +176,23 @@ These workflows run on every push and pull request to `main`. The first two can 
 
 Actions are pinned to a commit SHA with the version as a comment; Dependabot proposes updates of the actions and of the dev container features weekly, for releases at least 14 days old. Jobs run only in `JulianHayward/AzAPICall`, not in copies of the repository.
 
+## Documentation
+
+The [documentation site](https://julianhayward.github.io/AzAPICall/) is the folder [docs](docs). GitHub Pages publishes it from `main`, so a merge to `main` puts it online.
+
+- The pages are the Markdown files in `docs`. Link between them with the `.md` name; GitHub Pages turns these links into `.html`. Don't write two opening braces, or an opening brace and a percent sign, in a page: they have a special meaning in Jekyll.
+- A new page also needs an entry in the menu ([default.html](docs/_layouts/default.html)).
+- The diagram is [docs/_diagram/how-it-works.md](docs/_diagram/how-it-works.md) (Mermaid). `docs/how-it-works.html` is made from it; don't edit it directly. After a change, run:
+
+```powershell
+./docs/_diagram/Build-Diagram.ps1 -Open
+```
+
 ## Submitting a contribution
 
 - Keep changes focused and describe the problem, expected behavior, and compatibility impact.
 - Include a reproducible example or regression check where practical. Remove credentials and sensitive tenant/resource information from examples and logs.
-- Update documentation when parameters, endpoint support, output shapes, or failure behavior change.
+- Update the [documentation](#documentation) when parameters, endpoint support, output shapes, or failure behavior change.
 - Generated distribution files are maintained in this repository. For contributions that include a rebuild, include the corresponding source and intended generated-file changes together; coordinate ZIP/release-artifact inclusion with the maintainer.
 - Documentation-only contributions need not rebuild. A source-only contribution fails the build consistency check until the packages are rebuilt; say so in the pull request, and the maintainer rebuilds (and raises the version) before merging.
 - Avoid unrelated stable/beta version changes or artifacts produced accidentally while testing.

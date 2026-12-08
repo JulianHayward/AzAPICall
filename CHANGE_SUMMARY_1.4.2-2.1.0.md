@@ -20,7 +20,7 @@ It is a major version because the error handler (RuleSet) contract changed and s
   - The handler can read `$retryAfterSeconds` (wait requested by the server, or `$null`) and `$throttleSettings`.
   - The handler contract is documented in CONTRIBUTING, "Error handler contract".
 - **Storage listings with more than one page:** `-listenOn Content` (and `Raw`) now returns one element per page, where 1.4.2 returned the first page only. See [Storage `NextMarker` pagination](#fixes).
-- **Writes that get no answer are not repeated:** a `PUT`, `PATCH`, `DELETE` or writing `POST` without an HTTP response ends after one request; see "Requests without an HTTP response" under [Fixes](#fixes). The same goes for a `POST` that only reads but that AzAPICall does not know as a read (README, "Throttling and retries").
+- **Writes that get no answer are not repeated:** a `PUT`, `PATCH`, `DELETE` or writing `POST` without an HTTP response ends after one request; see "Requests without an HTTP response" under [Fixes](#fixes). The same goes for a `POST` that only reads but that AzAPICall does not know as a read (see [What counts as a read](docs/errors-and-retries.md#what-counts-as-a-read)).
 - **API call tracking:** `RetryAuthorizationFailedCounter` shows the count of the current call, not the module-wide count.
 
 ## Throttling and retries
@@ -35,15 +35,15 @@ It is a major version because the error handler (RuleSet) contract changed and s
   - Cost Management query.
   - Microsoft Graph: per first path segment.
   - Other endpoints: per host.
-- **Request timeout (opt-in):** `$azAPICallConf['requestSettings'].timeoutSeconds` ends requests that hang. Off by default. See README, "Request timeout".
+- **Request timeout (opt-in):** `$azAPICallConf['requestSettings'].timeoutSeconds` ends requests that hang. Off by default. See [Set a time limit](docs/errors-and-retries.md#set-a-time-limit).
 - **5xx responses** that are retried as transient errors wait at least as long as `Retry-After` asks (up to `maxWaitSeconds`, 300 seconds by default), also without a body or with a body that is not JSON. A few error codes with a rule of their own keep that rule's wait.
 - **HTTP 529** (overloaded) is handled as throttling for every endpoint, with exponential waits (2, 4, 8, 16, 32, then 60 seconds) unless the answer carries `Retry-After`.
 - **Throttle budget per request:** `maxThrottleRetries` (consecutive retries; unlimited by default, as before) and `maxThrottleWaitSeconds` (total wait until the request succeeds; default 1800). Both start again after every successful response, so each page of a long list has the full budget. In 1.4.2 a permanently throttled request retried forever.
-- **New settings** in `$azAPICallConf['throttleSettings']`, created by `initAzAPICall`: `honourRetryAfter`, `shareCooldown`, `maxWaitSeconds`, `jitterMilliseconds`, `maxThrottleRetries`, `maxThrottleWaitSeconds`, `maxTokenRefresh`. See README, "Throttling and retries".
+- **New settings** in `$azAPICallConf['throttleSettings']`, created by `initAzAPICall`: `honourRetryAfter`, `shareCooldown`, `maxWaitSeconds`, `jitterMilliseconds`, `maxThrottleRetries`, `maxThrottleWaitSeconds`, `maxTokenRefresh`. See [Throttling](docs/errors-and-retries.md#throttling).
 
 ## New: AzAPICallBatch
 
-`AzAPICallBatch` runs many requests in one call and returns, for every request, what `AzAPICall` would return for it. See README, "AzAPICallBatch" and "AzAPICallBatch examples".
+`AzAPICallBatch` runs many requests in one call and returns, for every request, what `AzAPICall` would return for it. See [AzAPICallBatch](docs/azapicallbatch.md).
 
 - **Microsoft Graph:** `GET` requests to `v1.0` and `beta` travel in [JSON batch](https://learn.microsoft.com/en-us/graph/json-batching) envelopes of up to 20 requests, one API version per envelope.
   - The read-only actions `getByIds`, `getMemberGroups`, `getMemberObjects`, `checkMemberGroups` and `checkMemberObjects` travel in envelopes too. They are `POST` requests with a body, which is embedded in the envelope as is.
@@ -87,7 +87,7 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 
 ## New: Azure Monitor metrics batch API
 
-- **Endpoint `MonitorMetrics`:** `POST https://<region>.metrics.monitor.azure.com/subscriptions/<id>/metrics:getBatch` reads metrics for up to 50 resources per call (one subscription, region and resource type). The token audience is `https://metrics.monitor.azure.com`. See README, "Supported endpoints".
+- **Endpoint `MonitorMetrics`:** `POST https://<region>.metrics.monitor.azure.com/subscriptions/<id>/metrics:getBatch` reads metrics for up to 50 resources per call (one subscription, region and resource type). The token audience is `https://metrics.monitor.azure.com`. See [Azure Monitor metrics batch](docs/azapicall.md#azure-monitor-metrics-batch).
 - Use `-listenOn Content`: the answer's top-level array is `values`, which the default `Value` mode does not return. There is no paging.
 - **AzureCloud only:** the hosts and token audiences of other clouds are not documented. In other clouds `$azAPICallConf['azAPIEndpointUrls'].MonitorMetrics` is missing; callers can check for it and fall back to the per-resource ARM metrics call.
 
@@ -193,6 +193,7 @@ All items of the 1.4.2 backlog (`CHANGE_SUMMARY_1.4.1-1.4.2.md`) are resolved.
 ## Other changes
 
 - Updates the version from **1.4.2 to 2.1.0**.
+- The documentation moved from the README to its own [site](https://julianhayward.github.io/AzAPICall/), with a [diagram](https://julianhayward.github.io/AzAPICall/how-it-works.html) of how a call runs.
 
 ## Changes since 2.1.0-preview1
 
