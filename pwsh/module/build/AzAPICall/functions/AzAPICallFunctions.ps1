@@ -145,10 +145,17 @@ function AzAPICall {
 
     #Set defaults
     if (-not $method) { $method = 'GET' }
+    #a request body can be large (up to megabytes for an ingestion or an envelope) and can hold data: log lines and the default
+    #task name carry its first characters and its length only; with debug enabled (DebugAzAPICall) the whole body is logged
+    function shortenBody {
+        param ([string]$text)
+        if ($text.Length -gt 200) { return "$($text.Substring(0, 200))... ($($text.Length) characters)" }
+        return $text
+    }
     if (-not $currentTask) {
         $currentTask = $method + ' ' + $uri
         if ($body) {
-            $currentTask += ' ' + $body
+            $currentTask += ' ' + (shortenBody -text $body)
         }
     }
     if ($validateAccess) { $noPaging = $true }
@@ -170,6 +177,15 @@ function AzAPICall {
     if ($AzAPICallConfiguration['throttleSettings']) {
         foreach ($throttleSettingKey in @($AzAPICallConfiguration['throttleSettings'].Keys)) {
             $throttleSettings[$throttleSettingKey] = $AzAPICallConfiguration['throttleSettings'][$throttleSettingKey]
+        }
+    }
+    #request settings (created by initAzAPICall; defaults apply for configurations without them): timeoutSeconds 0 = no timeout
+    $requestSettings = @{
+        timeoutSeconds = 0
+    }
+    if ($AzAPICallConfiguration['requestSettings']) {
+        foreach ($requestSettingKey in @($AzAPICallConfiguration['requestSettings'].Keys)) {
+            $requestSettings[$requestSettingKey] = $AzAPICallConfiguration['requestSettings'][$requestSettingKey]
         }
     }
     #shared cool-downs (quota scope -> UTC ticks); $null for configurations created before 2.0.0
@@ -219,6 +235,7 @@ function AzAPICall {
         #reset per attempt: never evaluate a status, body or exception left over from a previous attempt
         $catchResult = $null
         $catchResultPlain = $null
+        $noHttpResponse = $false
         $storageExit = $null
         $rawException = $null
         $azAPIRequest = $null
@@ -316,23 +333,18 @@ function AzAPICall {
         $startAPICall = Get-Date
         $rawException = $null
         $saTokenRefreshed = $false
+        $requestParameters = @{ Uri = $uri; Method = $method; Headers = $Header }
+        if ($body) { $requestParameters.Body = $body }
+        if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') { $requestParameters.UseBasicParsing = $true }
+        if ($requestSettings.timeoutSeconds -gt 0) {
+            #TimeoutSec ends a request whose answer does not start (until the response headers); OperationTimeoutSeconds
+            #(PowerShell 7.4 and later) ends one whose answer stalls on the way. Both are needed.
+            $requestParameters.TimeoutSec = [int]$requestSettings.timeoutSeconds
+            if ($PSVersionTable.PSVersion -ge [version]'7.4') { $requestParameters.OperationTimeoutSeconds = [int]$requestSettings.timeoutSeconds }
+        }
+        $requestIsRead = $method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))
         try {
-            if ($body) {
-                if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') {
-                    $azAPIRequest = Invoke-WebRequest -Uri $uri -Method $method -Body $body -Headers $Header -UseBasicParsing
-                }
-                else {
-                    $azAPIRequest = Invoke-WebRequest -Uri $uri -Method $method -Body $body -Headers $Header
-                }
-            }
-            else {
-                if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') {
-                    $azAPIRequest = Invoke-WebRequest -Uri $uri -Method $method -Headers $Header -UseBasicParsing
-                }
-                else {
-                    $azAPIRequest = Invoke-WebRequest -Uri $uri -Method $method -Headers $Header
-                }
-            }
+            $azAPIRequest = Invoke-WebRequest @requestParameters
             $actualStatusCode = $azAPIRequest.StatusCode
             $actualStatusCodePhrase = 'OK'
         }
@@ -349,6 +361,7 @@ function AzAPICall {
                 $tryCounterConnectionRelatedError++
                 $connectionRelatedError = $true
                 $connectionRelatedErrorPhrase = $rawException
+                $noHttpResponse = $true
             }
             else {
                 if (-not [string]::IsNullOrWhiteSpace($rawException.Exception.Response.StatusCode)) {
@@ -364,6 +377,7 @@ function AzAPICall {
                 }
                 else {
                     $actualStatusCodePhrase = 'n/a'
+                    $noHttpResponse = $true
                 }
 
                 try {
@@ -447,7 +461,7 @@ function AzAPICall {
         $notTryCounter = $false
 
         #API Call Tracking
-        $tstmp = (Get-Date -Format 'yyyyMMddHHmmssms')
+        $tstmp = (Get-Date -Format 'yyyyMMddHHmmssfff')
         if ($null -ne $internalCallInfo) {
             #internal (AzAPICallBatch): last status, attempts and error body of this call
             $internalCallInfo.StatusCode = $actualStatusCode
@@ -486,6 +500,26 @@ function AzAPICall {
             return $storageExit
         }
 
+        #no HTTP response (the connection was closed or reset, the request timed out): the server may have executed the request.
+        #A read is sent again by the paths below (the error rules, or the 'unexpectedError' path when the exception carries a
+        #text). A write is sent again only if it provably never left (the name was not resolved, the connection or the TLS
+        #session was not established); otherwise it ends here, as an unhandled error: sent again, it could run twice
+        if ($noHttpResponse -and -not $requestIsRead) {
+            #HttpRequestError exists on .NET 8 and later (PowerShell 7.4); without it nothing is known, and the write is not sent again
+            #(the English text is what older .NET versions offer for a name that was not resolved)
+            $neverSent = "$($rawException.Exception.HttpRequestError)" -in @('NameResolutionError', 'ConnectionError', 'SecureConnectionError', 'ProxyTunnelError') -or $rawException.ToString() -eq 'No such host is known.'
+            if (-not $neverSent) {
+                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$tryCounter; uri:`"$uri`"; no HTTP response ($rawException) - $method is not sent again: the request may have been executed; check before you repeat it - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                    setCallInfo -outcome 'Failed' -reason "no HTTP response; $method is not sent again, because the request may have been executed: $rawException"
+                    break
+                }
+                else {
+                    throw 'Error - check the last console output for details'
+                }
+            }
+        }
+
         if ($saTokenRefreshed) {
             $saTokenRefreshed = $false
         }
@@ -493,7 +527,7 @@ function AzAPICall {
             $message = "try#$($tryCounter) processing: $($currenttask) uri: '$($uri)'"
 
             if ($body) {
-                $message += " body: '$($body | Out-String)'"
+                $message += " body: '$(if ($doDebugAzAPICall) { $body | Out-String } else { shortenBody -text $body })'"
             }
 
             debugAzAPICall -debugMessage $message
@@ -557,7 +591,8 @@ function AzAPICall {
                                 #the error handler returns the delay instead of sleeping itself
                                 if ($AzAPICallErrorHandlerResponse.retryAfterSeconds -gt 0) {
                                     $retryWaitSeconds = [double]$AzAPICallErrorHandlerResponse.retryAfterSeconds
-                                    if ($retryWaitSeconds -gt $throttleSettings.maxWaitSeconds) {
+                                    #0 = no cap (a cap of 0 seconds would retry without any wait, and the throttle budget, which adds up the waits, would never end it)
+                                    if ($throttleSettings.maxWaitSeconds -gt 0 -and $retryWaitSeconds -gt $throttleSettings.maxWaitSeconds) {
                                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - requested wait $retryWaitSeconds seconds capped at maxWaitSeconds $($throttleSettings.maxWaitSeconds)"
                                         $retryWaitSeconds = $throttleSettings.maxWaitSeconds
                                     }
@@ -724,7 +759,7 @@ function AzAPICall {
                                 }
                             }
                             if ($null -ne $nextPage.body) {
-                                debugAzAPICall -debugMessage "`$body: $($nextPage.body)"
+                                debugAzAPICall -debugMessage "`$body: $(if ($doDebugAzAPICall) { $nextPage.body } else { shortenBody -text $nextPage.body })"
                                 $body = $nextPage.body
                             }
                             $notTryCounter = $true
@@ -1550,7 +1585,11 @@ function AzAPICallBatch {
 
         if ($action -eq 'retry') {
             $waitSeconds = 0.0
-            if ($handlerResponse.retryAfterSeconds -gt 0) { $waitSeconds = [Math]::Min([double]$handlerResponse.retryAfterSeconds, $throttleSettings.maxWaitSeconds) }
+            if ($handlerResponse.retryAfterSeconds -gt 0) {
+                $waitSeconds = [double]$handlerResponse.retryAfterSeconds
+                #0 = no cap, as in AzAPICall
+                if ($throttleSettings.maxWaitSeconds -gt 0) { $waitSeconds = [Math]::Min($waitSeconds, [double]$throttleSettings.maxWaitSeconds) }
+            }
             if ($handlerResponse.throttled -or $status -eq 429) {
                 $workItem.RetryState.Throttle++
                 $workItem.RetryState.ThrottleWaitSeconds += $waitSeconds
@@ -1624,7 +1663,7 @@ function AzAPICallBatch {
                         TryCounterConnectionRelatedError     = 0
                         RetryAuthorizationFailedCounter      = $(if ($workItem.RetryState.AuthorizationFailed) { $workItem.RetryState.AuthorizationFailed } else { $null })
                         RestartDueToDuplicateNextlinkCounter = $workItem.DuplicateLinkRestarts
-                        TimeStamp                            = (Get-Date -Format 'yyyyMMddHHmmssms')
+                        TimeStamp                            = (Get-Date -Format 'yyyyMMddHHmmssfff')
                         Duration                             = $durationSeconds
                         StatusCode                           = $itemStatus
                         StatusCodePhrase                     = $(try { [string][System.Net.HttpStatusCode]$itemStatus } catch { 'n/a' })
@@ -1912,8 +1951,18 @@ function AzAPICallBatch {
             }
             $chunkSize = $maxBatchSize
             if ($routeGroup.Name -like 'GraphBatch:*') { $chunkSize = [Math]::Min($maxBatchSize, 20) }
+            $routeEndpoint = getRouteEndpoint -route $routeGroup.Name
             for ($offset = 0; $offset -lt $groupItems.Count; $offset += $chunkSize) {
                 $chunk = @($groupItems[$offset..([Math]::Min($offset + $chunkSize, $groupItems.Count) - 1)])
+                #an earlier envelope of this round may have changed what is ready:
+                #- its token was rejected: the remaining requests wait for the next round, which requests the token first
+                if ($tokenRefreshEndpoints.Contains($routeEndpoint)) { break }
+                #- a quota is cooling down (throttled, or the Azure Resource Graph quota is used up): its requests wait for a later
+                #  round instead of being sent into it; requests on other quotas are sent
+                if ($useSharedCooldown) {
+                    $chunk = @($chunk | Where-Object { (azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope (azAPICallGetThrottleScope -Uri $_.Uri -Method $_.Method -TargetEndpoint $routeEndpoint)) -le 0 })
+                    if ($chunk.Count -eq 0) { continue }
+                }
                 if ($routeGroup.Name -eq 'ARMBatch') {
                     if ($batchState.ARMBatchDisabled) {
                         #the circuit breaker tripped in this round: the remaining requests are routed again ('Single') in the next round
@@ -2027,8 +2076,10 @@ function azAPICallGetReadOnlyPostKind {
     #  'GraphAction'    Microsoft Graph read-only action (getByIds, getMemberGroups, ...)
     #  'ARMAction'      Azure Resource Manager read-only action (policyStates/latest/summarize, getEntities, ...)
     #  'MonitorMetrics' Azure Monitor metrics batch query (metrics:getBatch)
-    #Used by AzAPICallBatch (which POSTs travel in envelopes) and by the error handler (which POSTs are retried on a 503 or
-    #504 by status code). Any other POST, and every PUT, PATCH and DELETE, is treated as a write.
+    #  'CostManagementQuery', 'LogAnalyticsQuery', 'KustoQuery' (never in an envelope)
+    #Used by AzAPICallBatch (which POSTs travel in envelopes: the first three kinds only), by AzAPICall (a request that got no HTTP
+    #response is sent again only if it is a read) and by the error handler (which POSTs are retried on a 503 or 504 by status code).
+    #Any other POST, and every PUT, PATCH and DELETE, is treated as a write.
     param (
         [Parameter(Mandatory)]
         [string]
@@ -2048,7 +2099,8 @@ function azAPICallGetReadOnlyPostKind {
     if ($graphUrl -and $uri -match "^$([regex]::Escape($graphUrl))/(v1\.0|beta)/[^?#]*/(microsoft\.graph\.)?($($graphReadOnlyActions -join '|'))(\?.*)?$") {
         return 'GraphAction'
     }
-    #not listed on purpose: Cost Management query (a read, but with a strict quota of its own; envelopes would not save time)
+    #Cost Management query is a kind of its own below: a read (safe to send again), but AzAPICallBatch does not put it into
+    #envelopes (a strict quota of its own; envelopes would not save time)
     $armReadOnlyActionPaths = @(
         '(/[^?#]*)?/providers/Microsoft\.PolicyInsights/policyStates/latest/summarize'
         '/providers/Microsoft\.Management/getEntities'
@@ -2058,9 +2110,21 @@ function azAPICallGetReadOnlyPostKind {
     if ($armUrl -and $uri -match "^$([regex]::Escape($armUrl))($($armReadOnlyActionPaths -join '|'))(\?.*)?$") {
         return 'ARMAction'
     }
+    if ($armUrl -and $uri -match "^$([regex]::Escape($armUrl))(/[^?#]*)?/providers/Microsoft\.CostManagement/query(\?.*)?$") {
+        return 'CostManagementQuery'
+    }
     $metricsSuffix = [string]$AzAPICallConfiguration['azAPIEndpointUrls'].MonitorMetrics
     if ($metricsSuffix -and $uri -match "^https://[^/?#]+$([regex]::Escape($metricsSuffix))/subscriptions/[^/?#]+/metrics:getBatch(\?.*)?$") {
         return 'MonitorMetrics'
+    }
+    $logAnalyticsUrl = [string]$AzAPICallConfiguration['azAPIEndpointUrls'].LogAnalytics
+    if ($logAnalyticsUrl -and $uri -match "^$([regex]::Escape($logAnalyticsUrl))/[^?#]+/query(\?.*)?$") {
+        return 'LogAnalyticsQuery'
+    }
+    #Kusto: the query endpoint only; management commands (/rest/mgmt) can write
+    $kustoSuffix = [string]$AzAPICallConfiguration['azAPIEndpointUrls'].Kusto
+    if ($kustoSuffix -and $uri -match "^https://[^/?#]+$([regex]::Escape($kustoSuffix))/v[12]/rest/query(\?.*)?$") {
+        return 'KustoQuery'
     }
     return $null
 }
@@ -2239,7 +2303,9 @@ function AzAPICallErrorHandler {
 
     #429 and 529 are throttling whatever their body code says (Microsoft Graph answers some 429s with 'UnknownError'): the throttle rule below takes them
     #(also skipped by the getTenantId and policy compliance rules)
-    if ($actualStatusCode -ne 429 -and $actualStatusCode -ne 529 -and ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499)) {
+    #a 403 of an access test (-validateAccess) is the answer 'failed', whatever its body code says (Microsoft Graph answers some
+    #denied requests with 403 'UnknownError'): the -validateAccess rule below takes it. Other calls keep retrying such a 403
+    if ($actualStatusCode -ne 429 -and $actualStatusCode -ne 529 -and -not ($validateAccess -and $actualStatusCode -eq 403) -and ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499)) {
         $maxTries = 15
         if ($tryCounter -gt $maxTries) {
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: exit (after $maxTries tries)"
@@ -2405,6 +2471,20 @@ function AzAPICallErrorHandler {
             return $response
         }
         if (-not $catchResult.error.code) {
+            #no HTTP response, or a 503/504 without an error code (a gateway's answer; 500 and 502 were retried by the rule above):
+            #this may be transient, so it is tried again twice before the scope is given up as too large
+            if (($null -eq $actualStatusCode -or $actualStatusCode -ge 500) -and $tryCounter -lt 3) {
+                $sleepSeconds = @(3, 7, 12)[$tryCounter]
+                if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSeconds) {
+                    $sleepSeconds = $retryAfterSeconds
+                }
+                Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: no error code - try again in $sleepSeconds second(s) before handling it like 'Response too large'"
+                $response = @{
+                    action            = 'retry' #break or return or returnCollection or retry
+                    retryAfterSeconds = $sleepSeconds
+                }
+                return $response
+            }
             #seems API now returns null instead of 'ResponseTooLarge'
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: Response empty - handle like 'Response too large', skipping this scope - return 'ResponseTooLarge'"
             $response = @{
@@ -2450,6 +2530,21 @@ function AzAPICallErrorHandler {
             returnVar = 'ResourceOrResourcegroupNotFound'
         }
         return $response
+    }
+
+    elseif ($catchResult.error.code -eq 'DenyAssignmentAuthorizationFailed') {
+        #a deny assignment does not go away by waiting (unlike a role assignment that has not propagated yet, see the next rule):
+        #not retried; ends per unhandledErrorAction, as the AuthorizationFailed rule does after its retries
+        if ($validateAccess) {
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: return 'failed'"
+            $response = @{
+                action    = 'return' #break or return
+                returnVar = 'failed'
+            }
+            return $response
+        }
+        Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: denied by a deny assignment (not a missing role) - not retried"
+        $exitMsg = 'AzAPICall: exit (denied by a deny assignment)'
     }
 
     elseif ($catchResult.error.code -like '*AuthorizationFailed*') {
@@ -3615,11 +3710,15 @@ function initAzAPICall {
     $AzAPICallConfiguration['throttleSettings'] = @{
         honourRetryAfter       = $true #wait as long as the server asks (Retry-After); $false restores the pre-2.0.0 estimated waits
         shareCooldown          = $true #a throttled request makes other requests on the same quota (also in parallel runspaces) wait
-        maxWaitSeconds         = 300 #cap for a single wait
+        maxWaitSeconds         = 300 #cap for a single wait; 0 = no cap
         jitterMilliseconds     = 500 #random extra wait after a shared cool-down, so parallel callers do not retry at the same instant
         maxThrottleRetries     = 0 #consecutive throttled retries per call; 0 = unlimited
         maxThrottleWaitSeconds = 1800 #cumulative throttle wait until a request succeeds (each page of a list starts again); 0 = unlimited
         maxTokenRefresh        = 2 #consecutive token refreshes per call
+    }
+    #how requests are sent; change values on the returned configuration, e.g. $conf['requestSettings'].timeoutSeconds = 300
+    $AzAPICallConfiguration['requestSettings'] = @{
+        timeoutSeconds = 0 #seconds a request may take to start its answer, and may stall on the way; 0 = no timeout
     }
     #quota scope -> UTC ticks before which requests on that scope wait; shared across runspaces through the configuration
     $AzAPICallConfiguration['throttleState'] = [System.Collections.Hashtable]::Synchronized(@{})
@@ -4090,7 +4189,12 @@ function testAzModules {
 
     #Logging -preventWriteOutput $true -logMessage " Collecting Az modules versions"
     foreach ($azModule in $azModules) {
-        $azModuleVersion = (Get-InstalledModule -Name "$azModule" -ErrorAction Ignore).Version
+        #the version of the module that provides the cmdlet in this session: Get-InstalledModule takes seconds, reports the
+        #newest installed version (not the one in use) and finds nothing for modules installed without PowerShellGet
+        $azModuleVersion = [string](Get-Command -Name $testCommands[0] -ErrorAction Ignore | Where-Object { $_.Source -eq $azModule } | Select-Object -First 1).Version
+        if (-not $azModuleVersion) {
+            $azModuleVersion = [string](Get-Module -ListAvailable -Name $azModule | Sort-Object -Property Version -Descending | Select-Object -First 1).Version
+        }
         if ($azModuleVersion) {
             Logging -preventWriteOutput $true -logMessage "  Az Module $azModule Version: $azModuleVersion"
             Logging -preventWriteOutput $true -logMessage '  Required Az modules cmdlets check succeeded' -logMessageForegroundColor 'Green'
