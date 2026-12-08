@@ -145,10 +145,17 @@ function AzAPICall {
 
     #Set defaults
     if (-not $method) { $method = 'GET' }
+    #a request body can be large (up to megabytes for an ingestion or an envelope) and can hold data: log lines and the default
+    #task name carry its first characters and its length only; with debug enabled (DebugAzAPICall) the whole body is logged
+    function shortenBody {
+        param ([string]$text)
+        if ($text.Length -gt 200) { return "$($text.Substring(0, 200))... ($($text.Length) characters)" }
+        return $text
+    }
     if (-not $currentTask) {
         $currentTask = $method + ' ' + $uri
         if ($body) {
-            $currentTask += ' ' + $body
+            $currentTask += ' ' + (shortenBody -text $body)
         }
     }
     if ($validateAccess) { $noPaging = $true }
@@ -170,6 +177,15 @@ function AzAPICall {
     if ($AzAPICallConfiguration['throttleSettings']) {
         foreach ($throttleSettingKey in @($AzAPICallConfiguration['throttleSettings'].Keys)) {
             $throttleSettings[$throttleSettingKey] = $AzAPICallConfiguration['throttleSettings'][$throttleSettingKey]
+        }
+    }
+    #request settings (created by initAzAPICall; defaults apply for configurations without them): timeoutSeconds 0 = no timeout
+    $requestSettings = @{
+        timeoutSeconds = 0
+    }
+    if ($AzAPICallConfiguration['requestSettings']) {
+        foreach ($requestSettingKey in @($AzAPICallConfiguration['requestSettings'].Keys)) {
+            $requestSettings[$requestSettingKey] = $AzAPICallConfiguration['requestSettings'][$requestSettingKey]
         }
     }
     #shared cool-downs (quota scope -> UTC ticks); $null for configurations created before 2.0.0
@@ -219,6 +235,7 @@ function AzAPICall {
         #reset per attempt: never evaluate a status, body or exception left over from a previous attempt
         $catchResult = $null
         $catchResultPlain = $null
+        $noHttpResponse = $false
         $storageExit = $null
         $rawException = $null
         $azAPIRequest = $null
@@ -316,23 +333,18 @@ function AzAPICall {
         $startAPICall = Get-Date
         $rawException = $null
         $saTokenRefreshed = $false
+        $requestParameters = @{ Uri = $uri; Method = $method; Headers = $Header }
+        if ($body) { $requestParameters.Body = $body }
+        if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') { $requestParameters.UseBasicParsing = $true }
+        if ($requestSettings.timeoutSeconds -gt 0) {
+            #TimeoutSec ends a request whose answer does not start (until the response headers); OperationTimeoutSeconds
+            #(PowerShell 7.4 and later) ends one whose answer stalls on the way. Both are needed.
+            $requestParameters.TimeoutSec = [int]$requestSettings.timeoutSeconds
+            if ($PSVersionTable.PSVersion -ge [version]'7.4') { $requestParameters.OperationTimeoutSeconds = [int]$requestSettings.timeoutSeconds }
+        }
+        $requestIsRead = $method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))
         try {
-            if ($body) {
-                if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') {
-                    $azAPIRequest = Invoke-WebRequest -Uri $uri -Method $method -Body $body -Headers $Header -UseBasicParsing
-                }
-                else {
-                    $azAPIRequest = Invoke-WebRequest -Uri $uri -Method $method -Body $body -Headers $Header
-                }
-            }
-            else {
-                if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') {
-                    $azAPIRequest = Invoke-WebRequest -Uri $uri -Method $method -Headers $Header -UseBasicParsing
-                }
-                else {
-                    $azAPIRequest = Invoke-WebRequest -Uri $uri -Method $method -Headers $Header
-                }
-            }
+            $azAPIRequest = Invoke-WebRequest @requestParameters
             $actualStatusCode = $azAPIRequest.StatusCode
             $actualStatusCodePhrase = 'OK'
         }
@@ -349,6 +361,7 @@ function AzAPICall {
                 $tryCounterConnectionRelatedError++
                 $connectionRelatedError = $true
                 $connectionRelatedErrorPhrase = $rawException
+                $noHttpResponse = $true
             }
             else {
                 if (-not [string]::IsNullOrWhiteSpace($rawException.Exception.Response.StatusCode)) {
@@ -364,6 +377,7 @@ function AzAPICall {
                 }
                 else {
                     $actualStatusCodePhrase = 'n/a'
+                    $noHttpResponse = $true
                 }
 
                 try {
@@ -447,7 +461,7 @@ function AzAPICall {
         $notTryCounter = $false
 
         #API Call Tracking
-        $tstmp = (Get-Date -Format 'yyyyMMddHHmmssms')
+        $tstmp = (Get-Date -Format 'yyyyMMddHHmmssfff')
         if ($null -ne $internalCallInfo) {
             #internal (AzAPICallBatch): last status, attempts and error body of this call
             $internalCallInfo.StatusCode = $actualStatusCode
@@ -486,6 +500,26 @@ function AzAPICall {
             return $storageExit
         }
 
+        #no HTTP response (the connection was closed or reset, the request timed out): the server may have executed the request.
+        #A read is sent again by the paths below (the error rules, or the 'unexpectedError' path when the exception carries a
+        #text). A write is sent again only if it provably never left (the name was not resolved, the connection or the TLS
+        #session was not established); otherwise it ends here, as an unhandled error: sent again, it could run twice
+        if ($noHttpResponse -and -not $requestIsRead) {
+            #HttpRequestError exists on .NET 8 and later (PowerShell 7.4); without it nothing is known, and the write is not sent again
+            #(the English text is what older .NET versions offer for a name that was not resolved)
+            $neverSent = "$($rawException.Exception.HttpRequestError)" -in @('NameResolutionError', 'ConnectionError', 'SecureConnectionError', 'ProxyTunnelError') -or $rawException.ToString() -eq 'No such host is known.'
+            if (-not $neverSent) {
+                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$tryCounter; uri:`"$uri`"; no HTTP response ($rawException) - $method is not sent again: the request may have been executed; check before you repeat it - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                    setCallInfo -outcome 'Failed' -reason "no HTTP response; $method is not sent again, because the request may have been executed: $rawException"
+                    break
+                }
+                else {
+                    throw 'Error - check the last console output for details'
+                }
+            }
+        }
+
         if ($saTokenRefreshed) {
             $saTokenRefreshed = $false
         }
@@ -493,7 +527,7 @@ function AzAPICall {
             $message = "try#$($tryCounter) processing: $($currenttask) uri: '$($uri)'"
 
             if ($body) {
-                $message += " body: '$($body | Out-String)'"
+                $message += " body: '$(if ($doDebugAzAPICall) { $body | Out-String } else { shortenBody -text $body })'"
             }
 
             debugAzAPICall -debugMessage $message
@@ -557,7 +591,8 @@ function AzAPICall {
                                 #the error handler returns the delay instead of sleeping itself
                                 if ($AzAPICallErrorHandlerResponse.retryAfterSeconds -gt 0) {
                                     $retryWaitSeconds = [double]$AzAPICallErrorHandlerResponse.retryAfterSeconds
-                                    if ($retryWaitSeconds -gt $throttleSettings.maxWaitSeconds) {
+                                    #0 = no cap (a cap of 0 seconds would retry without any wait, and the throttle budget, which adds up the waits, would never end it)
+                                    if ($throttleSettings.maxWaitSeconds -gt 0 -and $retryWaitSeconds -gt $throttleSettings.maxWaitSeconds) {
                                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - requested wait $retryWaitSeconds seconds capped at maxWaitSeconds $($throttleSettings.maxWaitSeconds)"
                                         $retryWaitSeconds = $throttleSettings.maxWaitSeconds
                                     }
@@ -724,7 +759,7 @@ function AzAPICall {
                                 }
                             }
                             if ($null -ne $nextPage.body) {
-                                debugAzAPICall -debugMessage "`$body: $($nextPage.body)"
+                                debugAzAPICall -debugMessage "`$body: $(if ($doDebugAzAPICall) { $nextPage.body } else { shortenBody -text $nextPage.body })"
                                 $body = $nextPage.body
                             }
                             $notTryCounter = $true

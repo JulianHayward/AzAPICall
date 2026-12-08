@@ -27,7 +27,9 @@ function AzAPICallErrorHandler {
 
     #429 and 529 are throttling whatever their body code says (Microsoft Graph answers some 429s with 'UnknownError'): the throttle rule below takes them
     #(also skipped by the getTenantId and policy compliance rules)
-    if ($actualStatusCode -ne 429 -and $actualStatusCode -ne 529 -and ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499)) {
+    #a 403 of an access test (-validateAccess) is the answer 'failed', whatever its body code says (Microsoft Graph answers some
+    #denied requests with 403 'UnknownError'): the -validateAccess rule below takes it. Other calls keep retrying such a 403
+    if ($actualStatusCode -ne 429 -and $actualStatusCode -ne 529 -and -not ($validateAccess -and $actualStatusCode -eq 403) -and ($catchResult.error.code -like '*BadGateway*' -or $actualStatusCodePhrase -like '*BadGateway*' -or $catchResult.error.code -like '*GatewayTimeout*' -or $catchResult.error.code -like '*InvalidGatewayHost*' -or $catchResult.error.code -like '*ServerTimeout*' -or $catchResult.error.code -like '*ServiceUnavailable*' -or $catchResult.code -like '*ServiceUnavailable*' -or $catchResult.error.code -like '*MultipleErrorsOccurred*' -or $catchResult.code -like '*InternalServerError*' -or $catchResult.error.code -like '*InternalServerError*' -or $catchResult.error.code -like '*RequestTimeout*' -or $catchResult.code -like '*RequestTimeout*' -or $catchResult.error.code -like '*UnknownError*' -or $catchResult.error.code -eq 500 -or ($actualStatusCode -eq 500 -and $actualStatusCodePhrase -eq 'InternalServerError') -or $actualStatusCode -eq 502 -or $catchResult.error.code -eq 499)) {
         $maxTries = 15
         if ($tryCounter -gt $maxTries) {
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: exit (after $maxTries tries)"
@@ -193,6 +195,20 @@ function AzAPICallErrorHandler {
             return $response
         }
         if (-not $catchResult.error.code) {
+            #no HTTP response, or a 503/504 without an error code (a gateway's answer; 500 and 502 were retried by the rule above):
+            #this may be transient, so it is tried again twice before the scope is given up as too large
+            if (($null -eq $actualStatusCode -or $actualStatusCode -ge 500) -and $tryCounter -lt 3) {
+                $sleepSeconds = @(3, 7, 12)[$tryCounter]
+                if ($throttleSettings.honourRetryAfter -and $retryAfterSeconds -gt $sleepSeconds) {
+                    $sleepSeconds = $retryAfterSeconds
+                }
+                Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: no error code - try again in $sleepSeconds second(s) before handling it like 'Response too large'"
+                $response = @{
+                    action            = 'retry' #break or return or returnCollection or retry
+                    retryAfterSeconds = $sleepSeconds
+                }
+                return $response
+            }
             #seems API now returns null instead of 'ResponseTooLarge'
             Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: Response empty - handle like 'Response too large', skipping this scope - return 'ResponseTooLarge'"
             $response = @{
@@ -238,6 +254,21 @@ function AzAPICallErrorHandler {
             returnVar = 'ResourceOrResourcegroupNotFound'
         }
         return $response
+    }
+
+    elseif ($catchResult.error.code -eq 'DenyAssignmentAuthorizationFailed') {
+        #a deny assignment does not go away by waiting (unlike a role assignment that has not propagated yet, see the next rule):
+        #not retried; ends per unhandledErrorAction, as the AuthorizationFailed rule does after its retries
+        if ($validateAccess) {
+            Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: return 'failed'"
+            $response = @{
+                action    = 'return' #break or return
+                returnVar = 'failed'
+            }
+            return $response
+        }
+        Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - AzAPICall: denied by a deny assignment (not a missing role) - not retried"
+        $exitMsg = 'AzAPICall: exit (denied by a deny assignment)'
     }
 
     elseif ($catchResult.error.code -like '*AuthorizationFailed*') {

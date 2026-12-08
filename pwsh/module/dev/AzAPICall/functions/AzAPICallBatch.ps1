@@ -642,7 +642,11 @@ function AzAPICallBatch {
 
         if ($action -eq 'retry') {
             $waitSeconds = 0.0
-            if ($handlerResponse.retryAfterSeconds -gt 0) { $waitSeconds = [Math]::Min([double]$handlerResponse.retryAfterSeconds, $throttleSettings.maxWaitSeconds) }
+            if ($handlerResponse.retryAfterSeconds -gt 0) {
+                $waitSeconds = [double]$handlerResponse.retryAfterSeconds
+                #0 = no cap, as in AzAPICall
+                if ($throttleSettings.maxWaitSeconds -gt 0) { $waitSeconds = [Math]::Min($waitSeconds, [double]$throttleSettings.maxWaitSeconds) }
+            }
             if ($handlerResponse.throttled -or $status -eq 429) {
                 $workItem.RetryState.Throttle++
                 $workItem.RetryState.ThrottleWaitSeconds += $waitSeconds
@@ -716,7 +720,7 @@ function AzAPICallBatch {
                         TryCounterConnectionRelatedError     = 0
                         RetryAuthorizationFailedCounter      = $(if ($workItem.RetryState.AuthorizationFailed) { $workItem.RetryState.AuthorizationFailed } else { $null })
                         RestartDueToDuplicateNextlinkCounter = $workItem.DuplicateLinkRestarts
-                        TimeStamp                            = (Get-Date -Format 'yyyyMMddHHmmssms')
+                        TimeStamp                            = (Get-Date -Format 'yyyyMMddHHmmssfff')
                         Duration                             = $durationSeconds
                         StatusCode                           = $itemStatus
                         StatusCodePhrase                     = $(try { [string][System.Net.HttpStatusCode]$itemStatus } catch { 'n/a' })
@@ -1004,8 +1008,18 @@ function AzAPICallBatch {
             }
             $chunkSize = $maxBatchSize
             if ($routeGroup.Name -like 'GraphBatch:*') { $chunkSize = [Math]::Min($maxBatchSize, 20) }
+            $routeEndpoint = getRouteEndpoint -route $routeGroup.Name
             for ($offset = 0; $offset -lt $groupItems.Count; $offset += $chunkSize) {
                 $chunk = @($groupItems[$offset..([Math]::Min($offset + $chunkSize, $groupItems.Count) - 1)])
+                #an earlier envelope of this round may have changed what is ready:
+                #- its token was rejected: the remaining requests wait for the next round, which requests the token first
+                if ($tokenRefreshEndpoints.Contains($routeEndpoint)) { break }
+                #- a quota is cooling down (throttled, or the Azure Resource Graph quota is used up): its requests wait for a later
+                #  round instead of being sent into it; requests on other quotas are sent
+                if ($useSharedCooldown) {
+                    $chunk = @($chunk | Where-Object { (azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope (azAPICallGetThrottleScope -Uri $_.Uri -Method $_.Method -TargetEndpoint $routeEndpoint)) -le 0 })
+                    if ($chunk.Count -eq 0) { continue }
+                }
                 if ($routeGroup.Name -eq 'ARMBatch') {
                     if ($batchState.ARMBatchDisabled) {
                         #the circuit breaker tripped in this round: the remaining requests are routed again ('Single') in the next round

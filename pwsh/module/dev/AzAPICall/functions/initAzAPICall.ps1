@@ -80,11 +80,15 @@
     $AzAPICallConfiguration['throttleSettings'] = @{
         honourRetryAfter       = $true #wait as long as the server asks (Retry-After); $false restores the pre-2.0.0 estimated waits
         shareCooldown          = $true #a throttled request makes other requests on the same quota (also in parallel runspaces) wait
-        maxWaitSeconds         = 300 #cap for a single wait
+        maxWaitSeconds         = 300 #cap for a single wait; 0 = no cap
         jitterMilliseconds     = 500 #random extra wait after a shared cool-down, so parallel callers do not retry at the same instant
         maxThrottleRetries     = 0 #consecutive throttled retries per call; 0 = unlimited
         maxThrottleWaitSeconds = 1800 #cumulative throttle wait until a request succeeds (each page of a list starts again); 0 = unlimited
         maxTokenRefresh        = 2 #consecutive token refreshes per call
+    }
+    #how requests are sent; change values on the returned configuration, e.g. $conf['requestSettings'].timeoutSeconds = 300
+    $AzAPICallConfiguration['requestSettings'] = @{
+        timeoutSeconds = 0 #seconds a request may take to start its answer, and may stall on the way; 0 = no timeout
     }
     #quota scope -> UTC ticks before which requests on that scope wait; shared across runspaces through the configuration
     $AzAPICallConfiguration['throttleState'] = [System.Collections.Hashtable]::Synchronized(@{})
