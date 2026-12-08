@@ -12,12 +12,21 @@ function azAPICallGetTargetEndpoint {
     )
 
     $uriSplitted = $uri.split('/')
-    #host and port only: without a path, the text up to the third slash also holds the query or fragment, which must not
-    #decide the endpoint (and so which token is sent), for example 'https://example.org?x=.metrics.monitor.azure.com'
+    #host and port only, without a query or fragment
     $uriSplitted[2] = ($uriSplitted[2] -split '[?#]', 2)[0]
     #the default port written out (ARM uses https://management.azure.com:443/... in some links) is the same host;
     #any other port stays part of the host, which no endpoint matches
     if ($uriSplitted[2] -match '^[^@]+:443$') { $uriSplitted[2] = $uriSplitted[2].Substring(0, $uriSplitted[2].Length - 4) }
+    #the host must be a plain DNS name, the same as [uri] reads it: keep this check before any endpoint is matched
+    $parsedUri = $null
+    $hostAsSent = $null
+    if ([uri]::TryCreate($uri, [System.UriKind]::Absolute, [ref]$parsedUri) -and $parsedUri.HostNameType -eq [System.UriHostNameType]::Dns -and -not $parsedUri.UserInfo) {
+        $hostAsSent = "$($parsedUri.IdnHost)$(if (-not $parsedUri.IsDefaultPort) { ":$($parsedUri.Port)" })"
+    }
+    if (-not [string]::Equals($uriSplitted[2], $hostAsSent, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint (the host is not a plain host name): '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
+        throw (azAPICallCleanText -text "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'")
+    }
     if ($AzAPICallConfiguration['azAPIEndpointUrls'].Storage.where({ -not [string]::IsNullOrWhiteSpace($_) -and [System.Text.RegularExpressions.Regex]::Escape($uriSplitted[2]) -like "*$([System.Text.RegularExpressions.Regex]::Escape($_))" })) {
         return 'Storage'
     }
@@ -41,13 +50,13 @@ function azAPICallGetTargetEndpoint {
             if (($AzApiCallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].ARM).replace('https://', '')))) {
                 return ($AzApiCallConfiguration['azAPIEndpoints'].(($AzApiCallConfiguration['azAPIEndpointUrls'].ARM).replace('https://', '')))
             }
-            throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+            throw (azAPICallCleanText -text "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'")
         }
         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
         Logging -preventWriteOutput $true -logMessage "!c712e5a2 Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
-        throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+        throw (azAPICallCleanText -text "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'")
     }
     Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'" -logMessageForegroundColor 'Yellow'
     Logging -preventWriteOutput $true -logMessage "!ab981d8f Please report at $($AzApiCallConfiguration['htParameters'].gitHubRepository)" -logMessageForegroundColor 'Yellow'
-    throw "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'"
+    throw (azAPICallCleanText -text "Error - Unknown targetEndpoint: '$($uriSplitted[2])'; `$uri: '$uri'")
 }

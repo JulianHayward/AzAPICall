@@ -144,18 +144,26 @@ function AzAPICall {
 
 
     #Set defaults
+    #Invoke-WebRequest accepts 'PUT ' as PUT; the comparisons of the method below do not
+    $method = $method.Trim()
     if (-not $method) { $method = 'GET' }
-    #a request body can be large (up to megabytes for an ingestion or an envelope) and can hold data: log lines and the default
-    #task name carry its first characters and its length only; with debug enabled (DebugAzAPICall) the whole body is logged
-    function shortenBody {
+    #a read: GET, HEAD, an envelope of AzAPICallBatch, or a POST that only reads; everything else is treated as a write
+    function testIsRead {
+        return ($method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration))))
+    }
+    #a request body can be large (up to megabytes for an ingestion or an envelope), and the body of a write can hold secrets (a
+    #password, a key): log lines carry the first characters and the length of a read's body, and only the length of a write's
+    #body; with debug enabled (DebugAzAPICall) the whole body is logged
+    function describeBody {
         param ([string]$text)
+        if (-not (testIsRead)) { return "($($text.Length) characters)" }
         if ($text.Length -gt 200) { return "$($text.Substring(0, 200))... ($($text.Length) characters)" }
         return $text
     }
     if (-not $currentTask) {
         $currentTask = $method + ' ' + $uri
-        if ($body) {
-            $currentTask += ' ' + (shortenBody -text $body)
+        if ($body -and (testIsRead)) {
+            $currentTask += ' ' + (describeBody -text $body)
         }
     }
     if ($validateAccess) { $noPaging = $true }
@@ -258,7 +266,7 @@ function AzAPICall {
         $parsedUri = $null
         if ($uri -notlike 'https://*' -or -not [uri]::TryCreate($uri, [System.UriKind]::Absolute, [ref]$parsedUri)) {
             Logging -preventWriteOutput $true -logMessage "  [AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] Forced DEBUG: $currentTask -> check uri: '$uri' - EXIT"
-            throw "Error - check uri: '$uri'"
+            throw "Error - check uri: '$(azAPICallCleanText -text $uri)'"
         }
         #the default port written out (https://management.azure.com:443/...) is the same uri: removed from the host part, so the
         #error rules, the paging and the read-only checks, which compare uris as text, see it as written without the port
@@ -342,7 +350,8 @@ function AzAPICall {
         $startAPICall = Get-Date
         $rawException = $null
         $saTokenRefreshed = $false
-        $requestParameters = @{ Uri = $uri; Method = $method; Headers = $Header }
+        #Debug: with -Debug (or DebugPreference 'Continue'), Invoke-WebRequest would print the request, including the bearer token
+        $requestParameters = @{ Uri = $uri; Method = $method; Headers = $Header; Debug = $false }
         if ($body) { $requestParameters.Body = $body }
         if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') { $requestParameters.UseBasicParsing = $true }
         if ($timeoutSeconds -gt 0) {
@@ -351,7 +360,9 @@ function AzAPICall {
             $requestParameters.TimeoutSec = $timeoutSeconds
             if ($PSVersionTable.PSVersion -ge [version]'7.4') { $requestParameters.OperationTimeoutSeconds = $timeoutSeconds }
         }
-        $requestIsRead = $method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))
+        $requestIsRead = testIsRead
+        #a redirect is followed for reads only
+        if (-not $requestIsRead) { $requestParameters.MaximumRedirection = 0 }
         try {
             $azAPIRequest = Invoke-WebRequest @requestParameters
             $actualStatusCode = $azAPIRequest.StatusCode
@@ -398,7 +409,8 @@ function AzAPICall {
                 catch {
                     $catchResult = $catchResultPlain
                     $tryCounterUnexpectedError++
-                    if ($targetEndpoint -eq 'Storage' -and $catchResult -like '*InvalidAuthenticationInfoServer*The token is expired.') {
+                    #PowerShell 7.4 and later keep the XML tags of the error body, earlier versions remove them: match the texts only
+                    if ($targetEndpoint -eq 'Storage' -and $catchResult -like '*InvalidAuthenticationInfo*' -and $catchResult -like '*The token is expired*') {
                         $retryState.TokenRefresh++
                         if ($retryState.TokenRefresh -gt $throttleSettings.maxTokenRefresh) {
                             Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - token refresh budget exhausted ($($throttleSettings.maxTokenRefresh) refreshes, $targetEndpoint) - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
@@ -450,6 +462,10 @@ function AzAPICall {
                     }
                     elseif ($validateAccess -and $actualStatusCode -eq 403) {
                         #an access test denied with a body that is not JSON (for example a proxy's page): the error handler returns 'failed'
+                        $tryCounterUnexpectedError--
+                    }
+                    elseif (-not $requestIsRead -and $actualStatusCode -in 300..399) {
+                        #a write answered with a redirect (its body is usually a page, not JSON): ends the call below
                         $tryCounterUnexpectedError--
                     }
                     else {
@@ -545,7 +561,7 @@ function AzAPICall {
             $message = "try#$($tryCounter) processing: $($currenttask) uri: '$($uri)'"
 
             if ($body) {
-                $message += " body: '$(if ($doDebugAzAPICall) { $body | Out-String } else { shortenBody -text $body })'"
+                $message += " body: '$(if ($doDebugAzAPICall) { $body | Out-String } else { describeBody -text $body })'"
             }
 
             debugAzAPICall -debugMessage $message
@@ -569,6 +585,18 @@ function AzAPICall {
                         if ($method -eq 'HEAD' -and $actualStatusCode -eq 404) {
                             setCallInfo -outcome 'Success'
                             break
+                        }
+                        #a write answered with a redirect: not followed (see MaximumRedirection above) and not sent again, as the
+                        #answer would be the same
+                        if (-not $requestIsRead -and $actualStatusCode -in 300..399) {
+                            Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$tryCounter; uri:`"$uri`"; answered with a redirect ($actualStatusCode), which is not followed for $method - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                            if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                setCallInfo -outcome 'Failed' -reason "answered with a redirect ($actualStatusCode), which is not followed for $method"
+                                break
+                            }
+                            else {
+                                throw 'Error - check the last console output for details'
+                            }
                         }
 
                         $function:AzAPICallErrorHandler = $AzAPICallConfiguration['AzAPICallRuleSet'].AzAPICallErrorHandler
@@ -752,8 +780,8 @@ function AzAPICall {
                     if ($null -ne $internalCallInfo) { $internalCallInfo.Pages++ }
 
                     $isMore = $false
-                    #a PUT, PATCH or DELETE has no next page: following a link in its answer would send the write to that address
-                    if (-not $noPaging -and $method -notin @('PUT', 'PATCH', 'DELETE')) {
+                    #a PUT, PATCH or DELETE has no next page
+                    if (-not $noPaging -and $method -in @('GET', 'HEAD', 'POST')) {
                         $nextPageSplat = @{
                             content            = $azAPIRequestConvertedFromJson
                             uri                = $uri
@@ -778,13 +806,25 @@ function AzAPICall {
                                 }
                             }
                             if ($null -ne $nextPage.body) {
-                                debugAzAPICall -debugMessage "`$body: $(if ($doDebugAzAPICall) { $nextPage.body } else { shortenBody -text $nextPage.body })"
+                                debugAzAPICall -debugMessage "`$body: $(if ($doDebugAzAPICall) { $nextPage.body } else { describeBody -text $nextPage.body })"
                                 $body = $nextPage.body
                             }
                             $notTryCounter = $true
                             debugAzAPICall -debugMessage $nextPage.debugMessage
                         }
                         elseif ($nextPage.kind -in @('nextLink', 'odataNextLink', 'propertiesNextLink')) {
+                            #a link is followed only if it stays on the service of the request
+                            $nextLinkIssue = azAPICallGetNextLinkIssue -uri $uri -nextUri $nextPage.uri -method $method -AzAPICallConfiguration $AzAPICallConfiguration
+                            if ($nextLinkIssue) {
+                                Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask - next page link not followed: $nextLinkIssue; uri:`"$uri`" - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
+                                if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
+                                    setCallInfo -outcome 'Failed' -reason "next page link not followed: $nextLinkIssue"
+                                    break
+                                }
+                                else {
+                                    throw 'Error - check the last console output for details'
+                                }
+                            }
                             $isMore = $true
                             if ($nextPage.isDuplicate) {
                                 $duplicateCounterName = @{ nextLink = 'restartDueToDuplicateNextlinkCounter'; odataNextLink = 'restartDueToDuplicate@odataNextlinkCounter'; propertiesNextLink = 'restartDueToDuplicateNextlinkCounter' }[$nextPage.kind]

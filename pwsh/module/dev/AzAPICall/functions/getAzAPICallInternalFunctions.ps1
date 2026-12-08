@@ -4,6 +4,8 @@ function getAzAPICallInternalFunctions {
     $internalFunctionNames = @(
         'azAPICallUnroll'
         'azAPICallAddResponseToCollection'
+        'azAPICallCleanText'
+        'azAPICallGetNextLinkIssue'
         'azAPICallGetNextPage'
         'azAPICallGetReadOnlyPostKind'
         'azAPICallGetRetryAfterSeconds'

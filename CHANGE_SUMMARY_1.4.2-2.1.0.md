@@ -105,7 +105,8 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - A write is sent once and ends per `unhandledErrorAction`, because the service may have carried it out. It is sent again only if it cannot have reached the service (name not resolved, no connection; recognised on PowerShell 7.4 and later).
   - A URI that cannot be parsed (for example with an empty host, `https://.metrics.monitor.azure.com/...`) is not retried. `AzAPICall` throws "Error - check uri" at once, as it does for a URI that does not start with `https://`, whatever `unhandledErrorAction` is.
   - `AzAPICallBatch` rejects such a request during validation, before anything is sent.
-- **Writes do not follow a next page link:** when the answer to a `PUT`, `PATCH` or `DELETE` contained a `nextLink`, 1.4.2 sent the same write to that address.
+- **Writes do not follow a next page link:** AzAPICall no longer follows a `nextLink` in the answer to a `PUT`, `PATCH` or `DELETE`.
+- **Writes do not follow a redirect:** a write answered 3xx now ends per `unhandledErrorAction`. Reads still follow redirects.
 - **A write answered with a 2xx status above 204** (for example 207) was taken for an error and sent 6 times; it now counts as a success.
 - **503 and 504 with an unknown error code are retried for reads:** a 503 or 504 whose JSON error body no rule handled was an unhandled error. It is now retried like a 500, after all other rules had their turn, but only for reads:
   - `GET` and `HEAD`
@@ -118,7 +119,10 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - **A body code that means a transient server error** (for example Microsoft Graph answering 429 with `UnknownError`; also `ServiceUnavailable`, `InternalServerError` and the like) was retried as a 5xx error. The wait was not shared with other requests on the same quota, and the throttle budget did not apply.
   - **A Policy compliance summary** (`POST .../policyStates/latest/summarize`) answered 429 or 529 without an error code returned `ResponseTooLarge` at once, the value that means "skip this scope", for a request that was only throttled.
   - **Tasks named `getTenantId for subscriptionId '*'`** returned `unexpected` for a 429 with a code such as `TooManyRequests`, instead of waiting.
-- **Security - the endpoint is taken from the host only:** for a URI without a path, the text after the host (query or fragment) could decide the endpoint, and so which token was sent, and to which host. For example, 1.4.2 sent a Storage token to `example.org` for `https://example.org?x=.core.windows.net`. This needs a caller that passes such a URI. Storage, Monitor ingestion and Kusto, and the new `MonitorMetrics`, now match only the host and port.
+- **Security - stricter URI checks:** `AzAPICall` and `AzAPICallBatch` check the host of a URI more strictly before they send a token to it. Azure addresses work as before.
+- **Security - stricter checks of next page links:** a link must stay on the host of the request (Azure Resource Manager: also its regional hosts), and for a `POST` also on the same path or the same kind of query. Any other link ends the call per `unhandledErrorAction`. `AzAPICallBatch` applies the same check.
+- **Security - cleaned log text:** control and invisible characters are removed from log messages, pipeline logging commands in them have no effect, and further lines of a message are indented.
+- **Security - no bearer token in the debug stream:** with the common parameter `-Debug`, or `$DebugPreference = 'Continue'`, the request was printed, including its token.
 - **Security - the bearer token is no longer kept in the API call tracking:** for a request that failed, `arrayAPICallTracking` kept the exception (`RawException`) with the request it was thrown for, including its `Authorization` header. Exporting the tracking (for example with `ConvertTo-Json`, as shown in the README) wrote the live token. The header is now removed before the exception is stored; the rest of `RawException` is unchanged.
 - **Errors of `Getting Resource Properties*` tasks get the normal handling:** a rule for this task name (used by AzGovViz) returned `ResourceOrResourcegroupNotFound` for `ResourceGroupNotFound` and `ResourceNotFound`. It also kept every other error away from the rules after it:
   - a 429 was not waited for
@@ -137,7 +141,8 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 - **No stale state between attempts:** status, error body and exception are reset for each attempt. A 401 followed by a 503 with an empty body no longer triggers a second token refresh.
 - **A denied access test ends at once:** with `-validateAccess`, a 403 returns `failed` after one request, whatever its error code and also when its body is not JSON. Microsoft Graph answers some denied requests with the code `UnknownError`, which was retried 15 times (2 minutes). Calls without `-validateAccess` still retry that code.
 - **A Policy compliance summary** (`policyStates/latest/summarize`) that times out, or fails with a 503 or 504 without a body or without an error code in its JSON body, is tried twice more before it counts as `ResponseTooLarge`. Closed connections and bodies that are not JSON are retried as for any other read (7 requests in all) and then end per `unhandledErrorAction`.
-- **Request bodies are cut to 200 characters in the log:** from the fourth try on, and in the task name of a call without `-currentTask`, the whole body was logged, which could be megabytes and hold sensitive data. With `DebugAzAPICall` the whole body is still logged.
+- **Security - request bodies are kept out of the log:** from the fourth try on, and in the task name of a call without `-currentTask`, the whole body was logged, which could be megabytes and hold secrets. Now only the length of a write's body is logged, and the first 200 characters of a read's body (a query). With `DebugAzAPICall` the whole body is still logged.
+- **An expired Storage token is renewed on PowerShell 7.4 and later:** it was not recognised there, so every Storage request failed after 7 tries.
 - Removes a leftover `Write-Host` that printed the error body of `OperationNotAllowed` throttling responses.
 - **Smaller fixes** (all also in 1.4.2, except where noted):
   - A request answered "The offer MS-AZR-0110P is not supported" was retried for ever; it now ends after 16 requests, per `unhandledErrorAction`.
@@ -197,6 +202,8 @@ For testers of the first preview. The sections above describe what changed since
 - A write answered with a 2xx status above 204 is not sent again, and a `PUT`, `PATCH` or `DELETE` does not follow a next page link.
 - With `-validateAccess`, a 403 is not retried. A denial by a deny assignment is not retried. A Policy compliance summary is tried again after a time-out, and on a 503 or 504 without an error code.
 - New, off by default: a request timeout.
-- Request bodies are cut in the log, tracking timestamps have milliseconds, and `initAzAPICall` starts faster.
+- Security: stricter checks of URIs and next page links, no redirects for writes, cleaned log text, and no bearer token in the debug stream. See the "Security" entries under [Fixes](#fixes).
+- An expired Storage token is renewed on PowerShell 7.4 and later.
+- Request bodies are kept out of the log, tracking timestamps have milliseconds, and `initAzAPICall` starts faster.
 - `AzAPICallBatch`: after an envelope found a quota throttled or the token expired, the requests concerned in later envelopes wait; `preview1` still sent them in the same round.
 - `throttleSettings.maxWaitSeconds = 0` means no limit; in `preview1`, a throttled request was then retried without a wait, for ever.

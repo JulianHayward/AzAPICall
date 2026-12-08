@@ -313,7 +313,9 @@ Example: `AzAPICall -uri "https://management.azure.com/subscriptions?api-version
 
 ### Page sizes and pagination
 
-Page sizes are defined by each API, not by AzAPICall. `-noPaging` disables automatic continuation and returns only the first response page; it does not set the page size. Without this switch, the module follows supported `nextLink`, Resource Graph `$skipToken` and Storage `NextMarker` responses (never for `PUT`, `PATCH` and `DELETE`). See the Storage notes under [Supported endpoints](#supported-endpoints).
+Page sizes are defined by each API, not by AzAPICall. `-noPaging` disables automatic continuation and returns only the first response page; it does not set the page size. Without this switch, the module follows supported `nextLink`, Resource Graph `$skipToken` and Storage `NextMarker` responses (only for `GET` and `POST`). See the Storage notes under [Supported endpoints](#supported-endpoints).
+
+**Which links are followed:** a next page link is followed only if it stays on the host of the request (Azure Resource Manager: also its regional hosts). For a `POST`, it must also stay on the same path, or lead to the same kind of query (see "Reads" under [Throttling and retries](#throttling-and-retries)). Any other link ends the call per `-unhandledErrorAction`.
 
 **Microsoft Graph:** For the [list groups API](https://learn.microsoft.com/en-us/graph/api/group-list), request up to 999 groups per page using `$top`. Escape the dollar sign in a double-quoted PowerShell URI:
 
@@ -383,9 +385,28 @@ HTTP 529 (Azure Monitor metrics batch API) is handled as throttling: without `Re
 
 **Writes answered 2xx:** any 2xx status counts as a success and is not sent again. A 207 can report partial failures in its body; read it with `-listenOn Content`.
 
+**Writes answered with a redirect (3xx)** end per `-unhandledErrorAction`: AzAPICall follows redirects for reads only.
+
 **Server errors** are retried for every method, as in 1.4.x: 500, 502, and any status whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`, `InternalServerError`) up to 15 times (16 requests), errors without a body or with a JSON body that has no code and no message (for example `{}`) up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). A write can therefore be sent more than once; send writes that must not run twice (for example a Logs Ingestion `POST`) with your own retry logic, or check the outcome before you resend. When a server error retried this way carries `Retry-After`, AzAPICall waits at least that long (up to `maxWaitSeconds`); a few error codes with a rule of their own keep that rule's wait. Only a 503 or 504 whose JSON error code no rule knows is limited to reads, because a write sent again could run twice.
 
 **Reads** are `GET`, `HEAD`, the envelopes of `AzAPICallBatch` (which carry reads only), and these `POST`s: Azure Resource Graph, Cost Management, Log Analytics and Kusto queries, `metrics:getBatch`, and the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch). ARM `POST`s count as reads on the global host only, not on regional ones.
+
+### Rules for scripts that write
+
+AzAPICall treats everything that is not a read (see "Reads" above) as a write.
+
+- **Pass `-method` and a JSON string:** without `-method`, the request is sent as `GET`. Convert the body with `ConvertTo-Json`.
+- **Use `-listenOn Content`:** the default `Value` returns nothing for an answer without a `value` property, for example a created object. `-listenOn StatusCode` returns most error statuses instead of handling them, also a 429, so check the number yourself.
+- **Keep `-unhandledErrorAction Stop`:** with `Continue` or `ContinueQuiet`, a write that worked and one that was refused can both return nothing. If you need to continue, use [AzAPICallBatch](#azapicallbatch) and check `Outcome` and `StatusCode`.
+- **Check for a string:** some known errors are returned as a text, also with `Stop`; see [Partial results on errors](#partial-results-on-errors).
+- **A write can be sent more than once,** and an exception does not mean that nothing happened. Read the resource before you repeat a write. For a `POST` that must not run twice, see "Server errors" above.
+- **202 means accepted, not done:** AzAPICall does not wait for the operation. Use `-listenOn Raw` and follow the `Location` or `Azure-AsyncOperation` header yourself.
+- **The last writer wins:** custom headers such as `If-Match` cannot be sent.
+- **Use `-noPaging`** for every `POST` that is not a paged query.
+- **Keep secrets out of `-currentTask` and `-uri`:** both are logged and tracked. The body of a write is logged only with `DebugAzAPICall`.
+- **Bring your own dry run:** `-WhatIf` and `$WhatIfPreference` do not stop AzAPICall. Wrap the call in `if ($PSCmdlet.ShouldProcess(...))`.
+- **Do not change the Az context** (`Set-AzContext`, `Connect-AzAccount`) while a configuration is in use: new tokens come from the current context.
+- **Do not rely on an order in `AzAPICallBatch`:** put a read that depends on a write into a later call.
 
 ### Request timeout
 
@@ -402,7 +423,7 @@ The limit applies to the time until the answer starts and to a pause while it is
 To get some insights on all API calls you can check the `$azAPICallConf['arrayAPICallTracking']` object (synchronized ArrayList)
 
 ```POWERSHELL
-$azAPICallConf['arrayAPICallTracking'][0] | ConvertTo-Json -Depth 10
+$azAPICallConf['arrayAPICallTracking'][0] | ConvertTo-Json -Depth 3
 ```
 
 Example of a successful first request (the first attempt is tracked as `TryCounter: 1`):
@@ -428,7 +449,7 @@ Example of a successful first request (the first attempt is tracked as `TryCount
 
 `AzAPICallBatch` adds one record per envelope (its `CurrentTask` starts with `AzAPICallBatch envelope:`) and one record per request inside an envelope to `$azAPICallConf['arrayAPICallTrackingBatchItems']`. To count requests, add both lists; see [AzAPICallBatch](#azapicallbatch), "Tracking".
 
-On failure, `RawException` contains the PowerShell error record, not a pre-serialized JSON string. Its JSON representation depends on the error and serialization depth.
+On failure, `RawException` contains the PowerShell error record, not a pre-serialized JSON string. Its JSON representation depends on the error and serialization depth. Keep the depth low: an error record is deeply nested, and with `-Depth 10`, converting a single failed request can take minutes.
 
 You can also inspect request durations:
 

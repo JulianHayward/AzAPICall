@@ -157,20 +157,21 @@ function AzAPICallBatch {
         #the result is indexed by id: an [int] index on an ordered dictionary selects by position, not by key
         if ($fields['id'] -isnot [string]) { throw "Error - AzAPICallBatch: $requestLabel has an id of type [$($fields['id'].GetType().Name)]; ids must be strings (the result is indexed by id)" }
         $id = [string]$fields['id']
-        if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$id'" }
+        $idText = azAPICallCleanText -text $id
+        if ($results.Contains($id)) { throw "Error - AzAPICallBatch: duplicate id '$idText'" }
         $parsedUri = $null
-        if ([string]$fields['uri'] -notlike 'https://*' -or -not [uri]::TryCreate([string]$fields['uri'], [System.UriKind]::Absolute, [ref]$parsedUri)) { throw "Error - AzAPICallBatch: request '$id' needs a valid absolute https uri (got: '$($fields['uri'])')" }
+        if ([string]$fields['uri'] -notlike 'https://*' -or -not [uri]::TryCreate([string]$fields['uri'], [System.UriKind]::Absolute, [ref]$parsedUri)) { throw "Error - AzAPICallBatch: request '$idText' needs a valid absolute https uri (got: '$(azAPICallCleanText -text $fields['uri'])')" }
         #the default port written out is the same uri: removed from the host part, as AzAPICall does (envelope routing,
         #read-only checks and error rules compare uris as text); $fields is a copy, the caller's request is unchanged
         $fields['uri'] = ([string]$fields['uri']) -replace '^(https://[^/?#:@]+):443(?=[/?#]|$)', '$1'
         #a host AzAPICall does not know would make AzAPICall throw later, after other requests (also writes) ran
         try { $null = azAPICallGetTargetEndpoint -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration }
-        catch { throw "Error - AzAPICallBatch: request '$id' - $($_.Exception.Message)" }
+        catch { throw "Error - AzAPICallBatch: request '$idText' - $($_.Exception.Message)" }
         $itemListenOn = if ($fields['listenOn']) { [string]$fields['listenOn'] } else { 'Value' }
-        if ($itemListenOn -notin $validListenOn) { throw "Error - AzAPICallBatch: request '$id' has an invalid listenOn '$itemListenOn' (valid: $($validListenOn -join ', '))" }
+        if ($itemListenOn -notin $validListenOn) { throw "Error - AzAPICallBatch: request '$idText' has an invalid listenOn '$itemListenOn' (valid: $($validListenOn -join ', '))" }
         $itemUnhandledErrorAction = if ($fields['unhandledErrorAction']) { [string]$fields['unhandledErrorAction'] } else { $unhandledErrorAction }
-        if ($itemUnhandledErrorAction -notin @('Stop', 'Continue', 'ContinueQuiet')) { throw "Error - AzAPICallBatch: request '$id' has an invalid unhandledErrorAction '$itemUnhandledErrorAction'" }
-        $itemMethod = if ($fields['method']) { ([string]$fields['method']).ToUpper() } else { 'GET' }
+        if ($itemUnhandledErrorAction -notin @('Stop', 'Continue', 'ContinueQuiet')) { throw "Error - AzAPICallBatch: request '$idText' has an invalid unhandledErrorAction '$itemUnhandledErrorAction'" }
+        $itemMethod = if ($fields['method']) { ([string]$fields['method']).Trim().ToUpper() } else { 'GET' }
         $readOnlyPostKind = azAPICallGetReadOnlyPostKind -uri ([string]$fields['uri']) -AzAPICallConfiguration $AzAPICallConfiguration
         $isResourceGraph = $readOnlyPostKind -eq 'ResourceGraph'
         $isGraphReadOnlyPost = [bool]($itemMethod -eq 'POST' -and $fields['body'] -and $readOnlyPostKind -eq 'GraphAction')
@@ -193,7 +194,7 @@ function AzAPICallBatch {
                     $bodyIsJson = $false
                 }
             }
-            if (-not $bodyIsJson) { throw "Error - AzAPICallBatch: request '$id' has a body that is not JSON" }
+            if (-not $bodyIsJson) { throw "Error - AzAPICallBatch: request '$idText' has a body that is not JSON" }
         }
         if ($itemMethod -ne 'GET' -and -not $isResourceGraph -and -not $isGraphReadOnlyPost -and -not $isArmReadOnlyPost) {
             debugAzAPICallBatch -debugMessage "[$id] $itemMethod is sent once with AzAPICall (only GET, Azure Resource Graph queries and read-only actions travel in envelopes)"
@@ -573,6 +574,12 @@ function AzAPICallBatch {
                 return
             }
             if ($nextPage.kind -in @('nextLink', 'odataNextLink', 'propertiesNextLink')) {
+                #as in AzAPICall: a link is followed only if it stays on the service of the request
+                $nextLinkIssue = azAPICallGetNextLinkIssue -uri $workItem.Uri -nextUri $nextPage.uri -method $workItem.Method -AzAPICallConfiguration $AzAPICallConfiguration
+                if ($nextLinkIssue) {
+                    stopOrFail -workItem $workItem -reason "next page link not followed: $nextLinkIssue"
+                    return
+                }
                 if ($nextPage.isDuplicate) {
                     if ($workItem.DuplicateLinkRestarts -gt 3) {
                         stopOrFail -workItem $workItem -reason "the next page link repeats the request (restarted $($workItem.DuplicateLinkRestarts) times)"

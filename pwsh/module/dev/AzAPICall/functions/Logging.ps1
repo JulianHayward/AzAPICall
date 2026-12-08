@@ -25,6 +25,10 @@
         $logMessageWriteMethod = 'Warning'
     }
 
+    #clean the message: no control or invisible characters, no pipeline logging commands, further lines indented
+    #(the same rules as azAPICallCleanText, here in full: a runspace may have the text of this function only)
+    $logMessage = $logMessage -replace '\r\n?|[\n\x0B\f\x85\u2028\u2029]', "`n" -replace '[\p{Cc}\p{Cf}-[\t\n]]' -replace '##(?=(vso)?\[)', '# #' -replace '(?m)^(\s*):(?=:)', '$1: ' -replace '\n', "`n    "
+
     switch ($logMessageWriteMethod) {
         'Debug' { Write-Debug $logMessage }
         'Error' { Write-Error $logMessage }
