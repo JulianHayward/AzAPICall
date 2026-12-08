@@ -4,9 +4,9 @@
 
 AzAPICall simplifies calls to Microsoft Azure API endpoints by managing bearer tokens, handling common API errors, and following supported pagination formats.
 
-What changed since 1.4.2: [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2.1.0.md) (throttling: `Retry-After`, shared waits, retry budgets; `AzAPICallBatch`; Azure Monitor metrics batch API; fixes; breaking for custom RuleSets and multi-page Storage listings).
+What changed since 1.4.2: [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2.1.0.md) (throttling: `Retry-After`, shared waits, retry budgets; `AzAPICallBatch`; Azure Monitor metrics batch API; fixes; breaking for custom RuleSets, multi-page Storage listings and writes that get no answer).
 
-2.1.0 is published first as the prerelease `2.1.0-preview1` on the PowerShell Gallery. Install it with `Install-Module -Name AzAPICall -AllowPrerelease`; without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
+2.1.0 is published first as a prerelease, currently `2.1.0-preview2`, on the PowerShell Gallery. Install it with `Install-Module -Name AzAPICall -AllowPrerelease`; without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
 
 ## Table of contents
 
@@ -28,6 +28,7 @@ What changed since 1.4.2: [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2
     - [Page sizes and pagination](#page-sizes-and-pagination)
     - [Partial results on errors](#partial-results-on-errors)
     - [Throttling and retries](#throttling-and-retries)
+    - [Request timeout](#request-timeout)
     - [AzAPICall Tracking](#azapicall-tracking)
   - [Runtime environment](#runtime-environment)
     - [Azure DevOps](#azure-devops)
@@ -41,7 +42,7 @@ What changed since 1.4.2: [CHANGE_SUMMARY_1.4.2-2.1.0.md](CHANGE_SUMMARY_1.4.2-2
 ### Get & Set AzAPICall PowerShell module
 
 ```POWERSHELL
-#2.1.0 is a prerelease for now (2.1.0-preview1); without -AllowPrerelease, Install-Module installs 1.4.2
+#2.1.0 is a prerelease for now (2.1.0-preview2); without -AllowPrerelease, Install-Module installs 1.4.2
 Install-Module -Name AzAPICall -AllowPrerelease
 #Import-Module -Name AzAPICall
 ```
@@ -166,9 +167,9 @@ A request that is the only one of its envelope type in a round (Microsoft Graph 
 | `Result` | What `AzAPICall` returns for this request. |
 | `Outcome` | `Success`; `Returned` (the error handler returned a value, for example `Request_ResourceNotFound`); `Skipped` (`skipOnErrorCode`); `Failed` (unhandled error under `Continue`/`ContinueQuiet`, or a retry budget ran out). The same for requests sent with `AzAPICall` (`Via` `Single`). |
 | `StatusCode`, `Error` | Last HTTP status of the request; error details (`StatusCode`, `Code`, `Message`, `Body`) when the last answer was not a success (2xx) or the request did not succeed. `Error` is empty when the request succeeded with a 2xx answer, also after earlier failed attempts; it is filled when the request ended `Returned`, `Skipped` or `Failed`, also after a 2xx answer (for example an answer that could not be parsed). With `listenOn StatusCode`, a 404 gives `Outcome` `Success`, `Result` 404, and `Error` with the server's error answer. |
-| `Pages`, `Tries`, `Via` | Pages in `Result` (pages discarded by a restart are not counted), attempts (envelope attempts plus `AzAPICall` attempts), and `GraphBatch`, `ARMBatch` or `Single` (the route of the last attempt; `Single` when `AzAPICall` fetched the remaining pages). |
+| `Pages`, `Tries`, `Via` | Pages in `Result` (pages discarded by a restart are not counted), attempts (every envelope that carried the request counts, also one that failed or held no answer for it, plus the `AzAPICall` attempts; so `Tries` above 1 does not mean that the request was answered with an error), and `GraphBatch`, `ARMBatch` or `Single` (the route of the last attempt; `Single` when `AzAPICall` fetched the remaining pages). |
 
-**Errors and retries** work per request as in `AzAPICall`: the same error rules, `Retry-After`, shared waits per quota and retry budgets (see [Throttling and retries](#throttling-and-retries)). With `-unhandledErrorAction Stop` (default), the first unhandled error throws and ends the call. Use `Continue` or `ContinueQuiet` (per call or per request) to get partial results and check `Outcome` and `Error`. If a whole envelope fails, its requests are sent one by one with `AzAPICall`; with `-noFallback` they end as unhandled errors instead (`Failed` under `Continue`/`ContinueQuiet`; with `Stop`, the first one throws). Under `Continue`/`ContinueQuiet`, an exception inside `AzAPICall` (for example a next link that keeps repeating) also ends only its own request as `Failed`; requests to an unknown host are rejected during validation, before anything is sent.
+**Errors and retries** work per request as in `AzAPICall`: the same error rules, `Retry-After`, shared waits per quota and retry budgets (see [Throttling and retries](#throttling-and-retries)). After an envelope found a quota throttled or the token expired, the requests concerned in later envelopes wait too. With `-unhandledErrorAction Stop` (default), the first unhandled error throws and ends the call. Use `Continue` or `ContinueQuiet` (per call or per request) to get partial results and check `Outcome` and `Error`. If a whole envelope fails, its requests are sent one by one with `AzAPICall`; with `-noFallback` they end as unhandled errors instead (`Failed` under `Continue`/`ContinueQuiet`; with `Stop`, the first one throws). Under `Continue`/`ContinueQuiet`, an exception inside `AzAPICall` (for example a next link that keeps repeating) also ends only its own request as `Failed`; requests to an unknown host are rejected during validation, before anything is sent.
 
 **ARM batching (`-enableARMBatch`, opt-in):** Azure Resource Manager has a `/batch` endpoint that the Azure portal uses but that is **not a documented API**, so it is off by default:
 
@@ -182,7 +183,7 @@ A request that is the only one of its envelope type in a round (Microsoft Graph 
 
 **When batching pays off:** with many small reads, for example per-object Microsoft Graph requests. Measured: 6,150 per-object Graph requests (owners, app role assignments, `getMemberGroups` and others for 1,230 service principals) took 77 to 127 seconds as one `AzAPICall` each in 25 to 100 runspaces, and 13 to 15 seconds with `AzAPICallBatch` in 10 runspaces of 300 requests each (308 HTTP calls). With few requests, or with long paged lists, single calls in parallel runspaces can be faster: the envelopes of a round are sent one after another, and each waits for its slowest request. Split large inputs over a few runspaces, one `AzAPICallBatch` call each.
 
-**Tracking:** each envelope is one record in `$azAPICallConf['arrayAPICallTracking']`, with a `CurrentTask` that starts with `AzAPICallBatch envelope:` (the envelope request has its own task name, so error rules that match a caller's task name apply to the caller's requests, not to the envelope). Each request inside an envelope adds a record to `$azAPICallConf['arrayAPICallTrackingBatchItems']`, with the same properties plus `BatchItemId`, `BatchRound`, `BatchUri` and `Via`.
+**Tracking:** each envelope is one record in `$azAPICallConf['arrayAPICallTracking']`, with a `CurrentTask` that starts with `AzAPICallBatch envelope:` (the envelope request has its own task name, so error rules that match a caller's task name apply to the caller's requests, not to the envelope). Each request inside an envelope adds a record to `$azAPICallConf['arrayAPICallTrackingBatchItems']`, with the same properties plus `BatchItemId`, `BatchRound`, `BatchUri` and `Via`. For very large runs, `$azAPICallConf['arrayAPICallTrackingBatchItems'] = $null` switches these records off.
 
 ### AzAPICallBatch examples
 
@@ -223,15 +224,16 @@ $results['virtualMachines'].Result                 # all rows
 $results.Values | Group-Object Via -NoElement      # how the requests were sent: ARMBatch or Single
 ```
 
-**Large inputs in parallel runspaces.** Split the input into chunks and send one `AzAPICallBatch` call per runspace. All runspaces share the configuration, so they share tokens and throttle waits:
+**Large inputs in parallel runspaces.** Split the input into chunks and send one `AzAPICallBatch` call per runspace. All runspaces share the configuration, so they share tokens and throttle waits. Import the module by path: with several versions installed, an import by name can load another version than the one your script uses.
 
 ```POWERSHELL
+$azAPICallModule = Join-Path (Get-Module AzAPICall).ModuleBase 'AzAPICall.psd1'
 $chunkSize = 300
 $chunks = for ($i = 0; $i -lt $servicePrincipalIds.Count; $i += $chunkSize) {
     , @($servicePrincipalIds[$i..([Math]::Min($i + $chunkSize, $servicePrincipalIds.Count) - 1)])
 }
 $partialResults = $chunks | ForEach-Object -Parallel {
-    Import-Module AzAPICall
+    Import-Module $using:azAPICallModule
     $graph = ($using:azAPICallConf)['azAPIEndpointUrls'].MicrosoftGraph
     $requests = foreach ($spId in $_) {
         @{ id = "appRoleAssignments:$spId"; uri = "$graph/v1.0/servicePrincipals/$spId/appRoleAssignments" }
@@ -302,7 +304,7 @@ Example: `AzAPICall -uri "https://management.azure.com/subscriptions?api-version
 | consistencyLevel       | `string`  | For several [OData query parameters](https://docs.microsoft.com/en-us/graph/query-parameters) the `consistencyLevel`-header need to be set to `eventual`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |                                                         |
 | listenOn               | `string`  | Depending to the expected response of the API call the following values are accepted: `Value`, `Content`, `ContentProperties`, `Headers`, `StatusCode` or `Raw`. &#128161; An example for the ARM Subscriptions API: To get _one_ defined subscription you would use `-listenOn Content`, for get/list _all_ subscriptions you would use no `-listenOn`-parameter as the default `listenOn`-value would be `Value`. Think [singular/plural](#example-for-azure-resource-manager)                                                                                                                                                                                                       |                   default is `Value`                    |
 | noPaging | `switch` | Use `-noPaging` to disable automatic continuation and return only the first response page. Page size and limits are API-specific; AzAPICall does not impose a universal `$top` range. See [Page sizes and pagination](#page-sizes-and-pagination). | default is off |
-| validateAccess         | `switch`  | Use this parameter if you only want to validate that the requester has permissions to the enpoint, if authorization is denied AzAPICall returns 'failed'. (Using `-validateAccess` will set `noPaging` to `true`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |                                                         |
+| validateAccess         | `switch`  | Use this parameter if you only want to validate that the requester has permissions to the enpoint, if authorization is denied AzAPICall returns 'failed' (a 403 at once, without retries). (Using `-validateAccess` will set `noPaging` to `true`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |                                                         |
 | skipOnErrorCode        | `int32[]` | In some cases _(e.g. trying to add a user to a group were the user is already a member of)_ the API responde with an http status code 400. This is an expected error. To not throw an error and exit the script, you can use this parameter and set an expected error status code like `400`. You can also pass multiple errorcodes e.g. `-skipOnErrorCode 400,409`                                                                                                                                                                                                                                                                                                                    |                                                         |
 | saResourceGroupName | `string` | Storage only: the resource group of the storage account; named in the log when Storage denies access (`AuthorizationPermissionDenied`, `AuthorizationPermissionMismatch`) | |
 | unhandledErrorAction | `string` | For unhandled errors in the standard handler, `Stop` throws. `Continue` logs diagnostic details, stops the current request loop, and returns already collected results. `ContinueQuiet` does the same without the parameter dump. The caller can continue, but results may be partial; later pages are not fetched. See [Partial results on errors](#partial-results-on-errors). | default is `Stop`, options: `Continue`, `ContinueQuiet` |
@@ -339,6 +341,10 @@ For errors handled by the standard error handler, `-unhandledErrorAction Stop` t
 
 **Returned results may therefore be incomplete.** Inspect logs and API-call tracking before treating them as a complete inventory. `Continue` includes diagnostic details; `ContinueQuiet` omits the parameter dump but still logs the error. Some failures outside the standard handler can still throw regardless of this setting.
 
+**To see how a request ended,** send it through [AzAPICallBatch](#azapicallbatch) with `-unhandledErrorAction ContinueQuiet`; this also works for a single request. The result says whether an empty answer is really empty (`Outcome` `Success`) or the request was denied or failed (`StatusCode`, `Error`).
+
+**Some errors are returned, not thrown:** for a few known errors, AzAPICall returns a text instead of data, whatever `-unhandledErrorAction` is, for example `Request_ResourceNotFound` for a Microsoft Graph object that does not exist. Check for a string before you use the result.
+
 ### Throttling and retries
 
 When a request is throttled (HTTP 429 and similar), AzAPICall waits as long as the API asks and then retries. It reads the wait from the response: `Retry-After` (seconds or HTTP date), the Cost Management `x-ms-ratelimit-microsoft.costmanagement-*-retry-after` headers, or, for Azure Resource Graph, `x-ms-user-quota-resets-after`. If the response carries none of these, AzAPICall uses its own estimate.
@@ -363,17 +369,31 @@ $azAPICallConf['throttleSettings'].maxThrottleWaitSeconds = 3600
 | --- | --- | --- |
 | `honourRetryAfter` | `$true` | Wait as long as the API asks. `$false` restores the estimated waits of AzAPICall 1.x. |
 | `shareCooldown` | `$true` | Share the wait with other requests on the same quota. |
-| `maxWaitSeconds` | `300` | Upper limit for a single wait. |
+| `maxWaitSeconds` | `300` | Upper limit for a single wait; `0` means no limit. |
 | `jitterMilliseconds` | `500` | Random extra wait after a shared wait, so parallel callers do not retry at the same moment. |
 | `maxThrottleRetries` | `0` | Consecutive throttled retries per call; `0` means unlimited. |
 | `maxThrottleWaitSeconds` | `1800` | Total throttle wait of a request until it succeeds; each page of a list starts again. `0` means unlimited. |
 | `maxTokenRefresh` | `2` | Consecutive token refreshes per call after authentication errors. |
 
-`AuthorizationFailed` responses are retried up to 5 times per call; each call has its own count.
+`AuthorizationFailed` responses are retried up to 5 times per call; each call has its own count. A denial by a deny assignment (`DenyAssignmentAuthorizationFailed`) is not retried.
 
 HTTP 529 (Azure Monitor metrics batch API) is handled as throttling: without `Retry-After`, AzAPICall waits 2, 4, 8, 16, 32 and then 60 seconds. A 429 or 529 is handled as throttling whatever its body says (only an authorization or token error code in the body, such as `AuthorizationFailed`, takes its own rule): also when the body is not JSON (for example a gateway's HTML page) or carries a code that otherwise means a transient server error (Microsoft Graph answers some 429s with `UnknownError`).
 
-Server errors are retried for every method, as in 1.4.x: 500, 502, and any status whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`, `InternalServerError`) up to 15 times (16 requests), errors without a body or with a JSON body that has no code and no message (for example `{}`) up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). A write can therefore be sent more than once; send writes that must not run twice (for example a Logs Ingestion `POST`) with your own retry logic, or check the outcome before you resend. When a server error retried this way carries `Retry-After`, AzAPICall waits at least that long (up to `maxWaitSeconds`); a few error codes with a rule of their own keep that rule's wait. Only a 503 or 504 whose JSON error code no rule knows is limited to reads, because a write sent again could run twice. Reads are `GET`, `HEAD`, the `POST`s that only read (Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch), and `metrics:getBatch`), and the envelopes of `AzAPICallBatch`, which carry reads only.
+**No answer at all:** a request that got no HTTP response (the connection was closed, the answer was cut off, the request timed out) is sent again only if it is a read. A write ends per `-unhandledErrorAction`, because the service may have carried it out; check before you repeat it. A write that cannot have reached the service (name not resolved, no connection) is still sent again.
+
+**Server errors** are retried for every method, as in 1.4.x: 500, 502, and any status whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`, `InternalServerError`) up to 15 times (16 requests), errors without a body or with a JSON body that has no code and no message (for example `{}`) up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). A write can therefore be sent more than once; send writes that must not run twice (for example a Logs Ingestion `POST`) with your own retry logic, or check the outcome before you resend. When a server error retried this way carries `Retry-After`, AzAPICall waits at least that long (up to `maxWaitSeconds`); a few error codes with a rule of their own keep that rule's wait. Only a 503 or 504 whose JSON error code no rule knows is limited to reads, because a write sent again could run twice.
+
+**Reads** are `GET`, `HEAD`, the envelopes of `AzAPICallBatch` (which carry reads only), and these `POST`s: Azure Resource Graph, Cost Management, Log Analytics and Kusto queries, `metrics:getBatch`, and the Microsoft Graph and ARM read-only actions listed under [AzAPICallBatch](#azapicallbatch). ARM `POST`s count as reads on the global host only, not on regional ones.
+
+### Request timeout
+
+By default, AzAPICall waits for an answer without a time limit. To end requests that hang, set a limit in seconds on the configuration returned by `initAzAPICall`:
+
+```POWERSHELL
+$azAPICallConf['requestSettings'].timeoutSeconds = 300
+```
+
+The limit applies to the time until the answer starts and to a pause while it is transferred (the latter on PowerShell 7.4 and later), not to the whole transfer. A read that timed out is sent again up to 5 times; a write is not. Choose a value above your slowest request; Log Analytics queries, for example, can take 10 minutes. Token requests are not covered.
 
 ### AzAPICall Tracking
 
@@ -396,7 +416,7 @@ Example of a successful first request (the first attempt is tracked as `TryCount
   "TryCounterConnectionRelatedError": 0,
   "RetryAuthorizationFailedCounter": null,
   "RestartDueToDuplicateNextlinkCounter": 0,
-  "TimeStamp": "2022011316040343",
+  "TimeStamp": "20220113160403417",
   "Duration": 1.3137266,
   "StatusCode": 200,
   "StatusCodePhrase": "OK",
@@ -443,7 +463,7 @@ If you are using a PowerShell script within a pipeline and an `OIDC` service con
       ScriptType: 'InlineScript'
       Inline: |
         try {
-            Install-Module -Name 'AzAPICall' -RequiredVersion '2.1.0-preview1' -AllowPrerelease -ErrorAction Stop
+            Install-Module -Name 'AzAPICall' -RequiredVersion '2.1.0-preview2' -AllowPrerelease -ErrorAction Stop
         }
         catch {
             Write-Warning '33596ac3-5aab-4704-aef2-e1de6ac71f05'

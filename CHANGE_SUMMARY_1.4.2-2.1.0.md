@@ -1,8 +1,8 @@
 # Change summary: AzAPICall 1.4.2 → 2.1.0
 
-2.1.0 is the first release after 1.4.2. Version 2.0.0 was not published on its own; its changes are part of this summary. AzAPICallBeta 2.1.0 has the same content (it was 1.3.3.2).
+2.1.0 is the first release after 1.4.2. Version 2.0.0 was not published on its own; its changes are part of this summary.
 
-AzAPICall 2.1.0 is published first as the prerelease `2.1.0-preview1` on the PowerShell Gallery: `Install-Module -Name AzAPICall -AllowPrerelease`, or `-RequiredVersion '2.1.0-preview1' -AllowPrerelease` to pin it. Without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
+AzAPICall 2.1.0 is published first as a prerelease, currently `2.1.0-preview2`, on the PowerShell Gallery: `Install-Module -Name AzAPICall -AllowPrerelease`, or `-RequiredVersion '2.1.0-preview2' -AllowPrerelease` to pin it. If you tested the first preview, see [Changes since 2.1.0-preview1](#changes-since-210-preview1). Without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
 
 - **Throttling:** `Retry-After` is honoured, throttled requests share their wait per quota (also across `ForEach-Object -Parallel` runspaces), and every call has a retry budget.
 - **New `AzAPICallBatch`:** many requests in one call, sent as Microsoft Graph `$batch` and, opt-in, ARM `/batch` envelopes.
@@ -20,6 +20,7 @@ It is a major version because the error handler (RuleSet) contract changed and s
   - The handler can read `$retryAfterSeconds` (wait requested by the server, or `$null`) and `$throttleSettings`.
   - The handler contract is documented in CONTRIBUTING, "Error handler contract".
 - **Storage listings with more than one page:** `-listenOn Content` (and `Raw`) now returns one element per page, where 1.4.2 returned the first page only. See [Storage `NextMarker` pagination](#fixes).
+- **Writes that get no answer are not repeated:** a `PUT`, `PATCH`, `DELETE` or writing `POST` without an HTTP response ends after one request; see "Requests without an HTTP response" under [Fixes](#fixes). The same goes for a `POST` that only reads but that AzAPICall does not know as a read (README, "Throttling and retries").
 - **API call tracking:** `RetryAuthorizationFailedCounter` shows the count of the current call, not the module-wide count.
 
 ## Throttling and retries
@@ -34,6 +35,7 @@ It is a major version because the error handler (RuleSet) contract changed and s
   - Cost Management query.
   - Microsoft Graph: per first path segment.
   - Other endpoints: per host.
+- **Request timeout (opt-in):** `$azAPICallConf['requestSettings'].timeoutSeconds` ends requests that hang. Off by default. See README, "Request timeout".
 - **5xx responses** that are retried as transient errors wait at least as long as `Retry-After` asks (up to `maxWaitSeconds`, 300 seconds by default), also without a body or with a body that is not JSON. A few error codes with a rule of their own keep that rule's wait.
 - **HTTP 529** (overloaded) is handled as throttling for every endpoint, with exponential waits (2, 4, 8, 16, 32, then 60 seconds) unless the answer carries `Retry-After`.
 - **Throttle budget per request:** `maxThrottleRetries` (consecutive retries; unlimited by default, as before) and `maxThrottleWaitSeconds` (total wait until the request succeeds; default 1800). Both start again after every successful response, so each page of a long list has the full budget. In 1.4.2 a permanently throttled request retried forever.
@@ -98,13 +100,14 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - **Changed return shape:** for a listing with more than one page, `-listenOn Content` (and `Raw`) now returns one element per page, as an array.
     - Code that follows `NextMarker` itself should remove that loop, or pass `-noPaging`.
     - Code that casts the result to one `[xml]` document must handle one document per page, for example a container list with more than 5,000 containers.
-- **Requests without an HTTP response:** in 1.4.2, an exception without an HTTP response matched `skipOnErrorCode` (`$null -in $null`) and silently returned an empty result.
-  - Such requests are now retried by the default rule (up to 6 tries).
+- **Requests without an HTTP response** (the connection was closed, the answer was cut off, the request timed out): 1.4.2 sent such a request up to 7 times, also a write, which could then run more than once. When the answer was cut off or the request timed out, it sent the request once and returned an empty result without an error.
+  - A read is now sent again (up to 7 requests in all), then ends per `unhandledErrorAction`.
+  - A write is sent once and ends per `unhandledErrorAction`, because the service may have carried it out. It is sent again only if it cannot have reached the service (name not resolved, no connection; recognised on PowerShell 7.4 and later).
   - A URI that cannot be parsed (for example with an empty host, `https://.metrics.monitor.azure.com/...`) is not retried. `AzAPICall` throws "Error - check uri" at once, as it does for a URI that does not start with `https://`, whatever `unhandledErrorAction` is.
   - `AzAPICallBatch` rejects such a request during validation, before anything is sent.
 - **503 and 504 with an unknown error code are retried for reads:** a 503 or 504 whose JSON error body no rule handled was an unhandled error. It is now retried like a 500, after all other rules had their turn, but only for reads:
   - `GET` and `HEAD`
-  - the `POST`s that only read: Azure Resource Graph queries, the Microsoft Graph and ARM read-only actions, and `metrics:getBatch`
+  - the `POST`s that only read: Azure Resource Graph queries, Cost Management, Log Analytics and Kusto queries, the Microsoft Graph and ARM read-only actions, and `metrics:getBatch`
   - the envelopes of `AzAPICallBatch`
 
   Such a write is not retried, because it could run twice if sent again (for example a Logs Ingestion `POST`). Unchanged from 1.4.2: errors without a body, errors with a body that is not JSON, errors with a JSON body that has no code and no message (for example `{}`), and 5xx answers whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`) are retried for any method, writes included.
@@ -130,6 +133,9 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 - **Kusto token refresh (backlog finding 9):** generic token errors on Kusto now refresh the token of the target cluster.
 - **OIDC token exchange uses POST (backlog finding 1):** the GitHub Actions and Azure DevOps fallback sent the token request as GET.
 - **No stale state between attempts:** status, error body and exception are reset for each attempt. A 401 followed by a 503 with an empty body no longer triggers a second token refresh.
+- **A denied access test ends at once:** with `-validateAccess`, a 403 returns `failed` after one request, whatever its error code. Microsoft Graph answers some denied requests with the code `UnknownError`, which was retried 15 times (2 minutes). Calls without `-validateAccess` still retry that code.
+- **A Policy compliance summary** (`policyStates/latest/summarize`) that fails with a 503 or 504 without an error code, or gets no answer, is tried twice more before it counts as `ResponseTooLarge`.
+- **Request bodies are cut to 200 characters in the log:** from the fourth try on, and in the task name of a call without `-currentTask`, the whole body was logged, which could be megabytes and hold sensitive data. With `DebugAzAPICall` the whole body is still logged.
 - Removes a leftover `Write-Host` that printed the error body of `OperationNotAllowed` throttling responses.
 - **Smaller fixes** (all also in 1.4.2, except where noted):
   - A request answered "The offer MS-AZR-0110P is not supported" was retried for ever; it now ends after 16 requests, per `unhandledErrorAction`.
@@ -143,6 +149,9 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - `-consistencyLevel` replaced the request headers, so a regional ARM or Kusto request was sent without its token.
   - A Kusto URI with a query right after the host (`https://<cluster>?...`) requested a token for the wrong audience.
   - `HEAD` answered 404 waited 7 seconds before it ended.
+  - A denial by a deny assignment (`DenyAssignmentAuthorizationFailed`) was retried 5 times like a missing role; it is not retried any more.
+  - `initAzAPICall` starts about 3 seconds faster, and finds the Az.Accounts version also when the module was installed with PSResourceGet.
+  - `TimeStamp` in the API call tracking had minutes and seconds where its milliseconds should be; it now always has 17 digits.
   - A missing endpoint in the Az context ended `initAzAPICall` with a parameter error instead of the intended message, and `getJWTDetails` did not recognise a token that is not a JWT.
 
 All items of the 1.4.2 backlog (`CHANGE_SUMMARY_1.4.1-1.4.2.md`) are resolved.
@@ -154,7 +163,7 @@ All items of the 1.4.2 backlog (`CHANGE_SUMMARY_1.4.1-1.4.2.md`) are resolved.
   - Response shaping, next-page detection, `Retry-After` parsing, throttle scopes and the shared cool-down are separate internal functions. Both `AzAPICall` and `AzAPICallBatch` use them.
   - `initAzAPICall` stores their texts in `$azAPICallConf['AzAPICallInternalFunctions']`. Runspaces that only define the function texts from `getAzAPICallFunctions` therefore keep working.
   - See CONTRIBUTING, "Internal helper functions".
-- `initAzAPICall` creates new configuration keys: `throttleSettings`, `throttleState`, `AzAPICallInternalFunctions`, `arrayAPICallTrackingBatchItems` and `batchState`.
+- `initAzAPICall` creates new configuration keys: `throttleSettings`, `requestSettings`, `throttleState`, `AzAPICallInternalFunctions`, `arrayAPICallTrackingBatchItems` and `batchState`.
 
 ## Compatibility
 
@@ -176,4 +185,15 @@ All items of the 1.4.2 backlog (`CHANGE_SUMMARY_1.4.1-1.4.2.md`) are resolved.
 
 ## Other changes
 
-- Updates the version from **1.4.2 to 2.1.0** (AzAPICall) and from **1.3.3.2 to 2.1.0** (AzAPICallBeta).
+- Updates the version from **1.4.2 to 2.1.0**.
+
+## Changes since 2.1.0-preview1
+
+For testers of the first preview. The sections above describe what changed since 1.4.2.
+
+- A write that gets no HTTP response is sent once; `preview1` sent it up to 7 times.
+- With `-validateAccess`, a 403 is not retried. A denial by a deny assignment is not retried. A Policy compliance summary is tried again on a 503 or 504 without an error code.
+- New, off by default: a request timeout.
+- Request bodies are cut in the log, tracking timestamps have milliseconds, and `initAzAPICall` starts faster.
+- `AzAPICallBatch`: after an envelope found a quota throttled or the token expired, the requests concerned in later envelopes wait; `preview1` still sent them in the same round.
+- `throttleSettings.maxWaitSeconds = 0` means no limit; in `preview1`, a throttled request was then retried without a wait, for ever.
