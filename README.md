@@ -67,3 +67,4 @@ Thanks to the awesome contributors:
 - Simon Wahlin
 - Tim Stock
 - Tim Wanierke
+- Claudine
