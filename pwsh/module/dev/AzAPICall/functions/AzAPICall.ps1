@@ -188,6 +188,15 @@ function AzAPICall {
             $requestSettings[$requestSettingKey] = $AzAPICallConfiguration['requestSettings'][$requestSettingKey]
         }
     }
+    #whole seconds, rounded up (0 would mean no timeout); 2147483 is the longest timeout .NET accepts
+    $timeoutSeconds = 0
+    if (-not [string]::IsNullOrWhiteSpace($requestSettings.timeoutSeconds)) {
+        $timeoutValue = 0.0
+        if ($requestSettings.timeoutSeconds -is [bool] -or -not [double]::TryParse("$($requestSettings.timeoutSeconds)", [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$timeoutValue) -or -not ($timeoutValue -le 2147483)) {
+            throw "Error - requestSettings.timeoutSeconds must be a number of seconds up to 2147483 (0: no timeout), not '$($requestSettings.timeoutSeconds)'"
+        }
+        if ($timeoutValue -gt 0) { $timeoutSeconds = [int][Math]::Ceiling($timeoutValue) }
+    }
     #shared cool-downs (quota scope -> UTC ticks); $null for configurations created before 2.0.0
     $throttleState = $AzAPICallConfiguration['throttleState']
     #retry budgets for this invocation; a hashtable so the error handler (child scope) can update it
@@ -336,11 +345,11 @@ function AzAPICall {
         $requestParameters = @{ Uri = $uri; Method = $method; Headers = $Header }
         if ($body) { $requestParameters.Body = $body }
         if ($AzApiCallConfiguration['htParameters'].codeRunPlatform -eq 'AzureAutomation') { $requestParameters.UseBasicParsing = $true }
-        if ($requestSettings.timeoutSeconds -gt 0) {
+        if ($timeoutSeconds -gt 0) {
             #TimeoutSec ends a request whose answer does not start (until the response headers); OperationTimeoutSeconds
             #(PowerShell 7.4 and later) ends one whose answer stalls on the way. Both are needed.
-            $requestParameters.TimeoutSec = [int]$requestSettings.timeoutSeconds
-            if ($PSVersionTable.PSVersion -ge [version]'7.4') { $requestParameters.OperationTimeoutSeconds = [int]$requestSettings.timeoutSeconds }
+            $requestParameters.TimeoutSec = $timeoutSeconds
+            if ($PSVersionTable.PSVersion -ge [version]'7.4') { $requestParameters.OperationTimeoutSeconds = $timeoutSeconds }
         }
         $requestIsRead = $method -in @('GET', 'HEAD') -or ($method -eq 'POST' -and ($internalCallInfo.ReadOnlyEnvelope -eq $true -or (azAPICallGetReadOnlyPostKind -uri $uri -AzAPICallConfiguration $AzAPICallConfiguration)))
         try {
@@ -439,6 +448,10 @@ function AzAPICall {
                         #throttle rule matches on the status alone, so it waits (Retry-After, shared cool-down) as for a JSON body
                         $tryCounterUnexpectedError--
                     }
+                    elseif ($validateAccess -and $actualStatusCode -eq 403) {
+                        #an access test denied with a body that is not JSON (for example a proxy's page): the error handler returns 'failed'
+                        $tryCounterUnexpectedError--
+                    }
                     else {
                         Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$($tryCounterUnexpectedError) $($rawException)"
                         $unexpectedError = $true
@@ -447,6 +460,8 @@ function AzAPICall {
             }
 
         }
+        #a write answered with any 2xx was accepted (for example 207): sent again, it would run twice
+        $requestSucceeded = $actualStatusCode -in 200..204 -or (-not $requestIsRead -and $actualStatusCode -in 205..299)
         $endAPICall = Get-Date
         $durationAPICall = New-TimeSpan -Start $startAPICall -End $endAPICall
 
@@ -466,7 +481,7 @@ function AzAPICall {
             #internal (AzAPICallBatch): last status, attempts and error body of this call
             $internalCallInfo.StatusCode = $actualStatusCode
             $internalCallInfo.Tries = $tryCounter
-            $internalCallInfo.ErrorBody = $(if ($actualStatusCode -in 200..204) { $null } else { $catchResult })
+            $internalCallInfo.ErrorBody = $(if ($requestSucceeded) { $null } else { $catchResult })
         }
         $null = $AzApiCallConfiguration['arrayAPICallTracking'].Add([PSCustomObject]@{
                 CurrentTask                          = $currentTask
@@ -507,7 +522,10 @@ function AzAPICall {
         if ($noHttpResponse -and -not $requestIsRead) {
             #HttpRequestError exists on .NET 8 and later (PowerShell 7.4); without it nothing is known, and the write is not sent again
             #(the English text is what older .NET versions offer for a name that was not resolved)
-            $neverSent = "$($rawException.Exception.HttpRequestError)" -in @('NameResolutionError', 'ConnectionError', 'SecureConnectionError', 'ProxyTunnelError') -or $rawException.ToString() -eq 'No such host is known.'
+            #the exception must be about this request: after a redirect, it is about the next one, and this one was received
+            $failedRequest = $rawException.TargetObject
+            $isThisRequest = $failedRequest -isnot [System.Net.Http.HttpRequestMessage] -or ("$($failedRequest.Method)" -eq $method -and $failedRequest.RequestUri -eq [uri]$uri)
+            $neverSent = $isThisRequest -and ("$($rawException.Exception.HttpRequestError)" -in @('NameResolutionError', 'ConnectionError', 'SecureConnectionError', 'ProxyTunnelError') -or $rawException.ToString() -eq 'No such host is known.')
             if (-not $neverSent) {
                 Logging -preventWriteOutput $true -logMessage "[AzAPICall $($AzApiCallConfiguration['htParameters'].azAPICallModuleVersion)] $currentTask try #$tryCounter; uri:`"$uri`"; no HTTP response ($rawException) - $method is not sent again: the request may have been executed; check before you repeat it - unhandledErrorAction: $unhandledErrorAction" -logMessageForegroundColor 'DarkRed'
                 if ($unhandledErrorAction -in @('Continue', 'ContinueQuiet')) {
@@ -533,7 +551,7 @@ function AzAPICall {
             debugAzAPICall -debugMessage $message
             if ($unexpectedError -eq $false -and $connectionRelatedError -eq $false) {
                 debugAzAPICall -debugMessage 'unexpectedError: false'
-                if ($actualStatusCode -notin 200..204) {
+                if (-not $requestSucceeded) {
                     #if the token has exired it would only return statuscode 401 (ExpiredAuthenticationToken) and not the actual statuscode
                     #an exception without an HTTP response has no status to return: it goes to the error rules (retried, then per unhandledErrorAction)
                     if ($listenOn -eq 'StatusCode' -and $actualStatusCode -is [int] -and ($actualStatusCode -ne 401 -and $catchResult.error.code -ne 'ExpiredAuthenticationToken')) {
@@ -734,7 +752,8 @@ function AzAPICall {
                     if ($null -ne $internalCallInfo) { $internalCallInfo.Pages++ }
 
                     $isMore = $false
-                    if (-not $noPaging) {
+                    #a PUT, PATCH or DELETE has no next page: following a link in its answer would send the write to that address
+                    if (-not $noPaging -and $method -notin @('PUT', 'PATCH', 'DELETE')) {
                         $nextPageSplat = @{
                             content            = $azAPIRequestConvertedFromJson
                             uri                = $uri
@@ -870,7 +889,7 @@ function AzAPICall {
         }
     }
     until(
-        ($actualStatusCode -in 200..204 -and -not $isMore ) -or
+        ($requestSucceeded -and -not $isMore ) -or
         ($Method -eq 'HEAD' -and $actualStatusCode -eq 404)
     )
     if ($null -ne $internalCallInfo -and -not $internalCallInfo.Outcome) { $internalCallInfo.Outcome = 'Success' }

@@ -195,7 +195,8 @@ function AzAPICallErrorHandler {
             return $response
         }
         if (-not $catchResult.error.code) {
-            #no HTTP response, or a 503/504 without an error code (a gateway's answer; 500 and 502 were retried by the rule above):
+            #a time-out or a cut-off answer, or a 503/504 without an error code (500 and 502 were retried by the rule above; a closed
+            #connection and a body that is not JSON never come here, AzAPICall retries them itself as 'unexpectedError'):
             #this may be transient, so it is tried again twice before the scope is given up as too large
             if (($null -eq $actualStatusCode -or $actualStatusCode -ge 500) -and $tryCounter -lt 3) {
                 $sleepSeconds = @(3, 7, 12)[$tryCounter]

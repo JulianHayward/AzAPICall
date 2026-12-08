@@ -55,7 +55,7 @@ The handler must not sleep or request tokens itself. It returns one of:
 
 | Response | Effect in `AzAPICall` |
 | --- | --- |
-| `@{ action = 'retry'; retryAfterSeconds = <n> }` | Waits `<n>` seconds (capped at `maxWaitSeconds`), then retries. Add `throttled = $true` for throttling: the wait is shared per quota scope and counted against the throttle budget. |
+| `@{ action = 'retry'; retryAfterSeconds = <n> }` | Waits `<n>` seconds (capped at `maxWaitSeconds`, unless that is 0), then retries. Add `throttled = $true` for throttling: the wait is shared per quota scope and counted against the throttle budget. |
 | `@{ action = 'refreshToken'; retryAfterSeconds = <n>; tokenRefreshLimit = <n> }` | Refreshes the token of the target endpoint (Kusto: the cluster) within the token-refresh budget, waits, retries. `tokenRefreshLimit` is optional. |
 | `@{ action = 'break' }` | Ends the call and returns the results collected so far. |
 | `@{ action = 'return'; returnVar = <value> }` | Ends the call and returns `<value>` (for example `'ResourceGroupNotFound'`). |

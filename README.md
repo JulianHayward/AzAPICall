@@ -313,7 +313,7 @@ Example: `AzAPICall -uri "https://management.azure.com/subscriptions?api-version
 
 ### Page sizes and pagination
 
-Page sizes are defined by each API, not by AzAPICall. `-noPaging` disables automatic continuation and returns only the first response page; it does not set the page size. Without this switch, the module follows supported `nextLink`, Resource Graph `$skipToken` and Storage `NextMarker` responses. See the Storage notes under [Supported endpoints](#supported-endpoints).
+Page sizes are defined by each API, not by AzAPICall. `-noPaging` disables automatic continuation and returns only the first response page; it does not set the page size. Without this switch, the module follows supported `nextLink`, Resource Graph `$skipToken` and Storage `NextMarker` responses (never for `PUT`, `PATCH` and `DELETE`). See the Storage notes under [Supported endpoints](#supported-endpoints).
 
 **Microsoft Graph:** For the [list groups API](https://learn.microsoft.com/en-us/graph/api/group-list), request up to 999 groups per page using `$top`. Escape the dollar sign in a double-quoted PowerShell URI:
 
@@ -369,17 +369,19 @@ $azAPICallConf['throttleSettings'].maxThrottleWaitSeconds = 3600
 | --- | --- | --- |
 | `honourRetryAfter` | `$true` | Wait as long as the API asks. `$false` restores the estimated waits of AzAPICall 1.x. |
 | `shareCooldown` | `$true` | Share the wait with other requests on the same quota. |
-| `maxWaitSeconds` | `300` | Upper limit for a single wait; `0` means no limit. |
+| `maxWaitSeconds` | `300` | Upper limit for a single wait; `0` means no limit (a wait the API asks for counts up to 24 hours). |
 | `jitterMilliseconds` | `500` | Random extra wait after a shared wait, so parallel callers do not retry at the same moment. |
 | `maxThrottleRetries` | `0` | Consecutive throttled retries per call; `0` means unlimited. |
-| `maxThrottleWaitSeconds` | `1800` | Total throttle wait of a request until it succeeds; each page of a list starts again. `0` means unlimited. |
-| `maxTokenRefresh` | `2` | Consecutive token refreshes per call after authentication errors. |
+| `maxThrottleWaitSeconds` | `1800` | Total throttle wait of a request until it succeeds; each page of a list starts again. `0` means unlimited. In `AzAPICallBatch`, requests that wait for the same quota share it. |
+| `maxTokenRefresh` | `2` | Consecutive token refreshes per call after authentication errors (`AzAPICallBatch`: per call and endpoint). |
 
 `AuthorizationFailed` responses are retried up to 5 times per call; each call has its own count. A denial by a deny assignment (`DenyAssignmentAuthorizationFailed`) is not retried.
 
 HTTP 529 (Azure Monitor metrics batch API) is handled as throttling: without `Retry-After`, AzAPICall waits 2, 4, 8, 16, 32 and then 60 seconds. A 429 or 529 is handled as throttling whatever its body says (only an authorization or token error code in the body, such as `AuthorizationFailed`, takes its own rule): also when the body is not JSON (for example a gateway's HTML page) or carries a code that otherwise means a transient server error (Microsoft Graph answers some 429s with `UnknownError`).
 
-**No answer at all:** a request that got no HTTP response (the connection was closed, the answer was cut off, the request timed out) is sent again only if it is a read. A write ends per `-unhandledErrorAction`, because the service may have carried it out; check before you repeat it. A write that cannot have reached the service (name not resolved, no connection) is still sent again.
+**No answer at all:** a request that got no HTTP response (the connection was closed, the answer was cut off, the request timed out) is sent again only if it is a read. A write ends per `-unhandledErrorAction`, because the service may have carried it out; check before you repeat it. A write that cannot have reached the service (name not resolved, no connection) is still sent again (recognised on PowerShell 7.4 and later).
+
+**Writes answered 2xx:** any 2xx status counts as a success and is not sent again. A 207 can report partial failures in its body; read it with `-listenOn Content`.
 
 **Server errors** are retried for every method, as in 1.4.x: 500, 502, and any status whose error code names a transient server error (for example `ServiceUnavailable`, `GatewayTimeout`, `InternalServerError`) up to 15 times (16 requests), errors without a body or with a JSON body that has no code and no message (for example `{}`) up to 5 times (6 requests), and errors with a body that is not JSON up to 6 times (7 requests). A write can therefore be sent more than once; send writes that must not run twice (for example a Logs Ingestion `POST`) with your own retry logic, or check the outcome before you resend. When a server error retried this way carries `Retry-After`, AzAPICall waits at least that long (up to `maxWaitSeconds`); a few error codes with a rule of their own keep that rule's wait. Only a 503 or 504 whose JSON error code no rule knows is limited to reads, because a write sent again could run twice.
 
@@ -393,7 +395,7 @@ By default, AzAPICall waits for an answer without a time limit. To end requests 
 $azAPICallConf['requestSettings'].timeoutSeconds = 300
 ```
 
-The limit applies to the time until the answer starts and to a pause while it is transferred (the latter on PowerShell 7.4 and later), not to the whole transfer. A read that timed out is sent again up to 5 times; a write is not. Choose a value above your slowest request; Log Analytics queries, for example, can take 10 minutes. Token requests are not covered.
+The limit applies to the time until the answer starts and to a pause while it is transferred (the latter on PowerShell 7.4 and later), not to the whole transfer. A read that timed out is sent again up to 5 times (a Policy compliance summary twice; a request of `AzAPICallBatch` again on its own if its envelope kept failing); a write is not. Parts of a second are rounded up. Choose a value above your slowest request; Log Analytics queries, for example, can take 10 minutes. Token requests are not covered.
 
 ### AzAPICall Tracking
 

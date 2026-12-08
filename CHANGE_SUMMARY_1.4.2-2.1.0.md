@@ -105,6 +105,8 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - A write is sent once and ends per `unhandledErrorAction`, because the service may have carried it out. It is sent again only if it cannot have reached the service (name not resolved, no connection; recognised on PowerShell 7.4 and later).
   - A URI that cannot be parsed (for example with an empty host, `https://.metrics.monitor.azure.com/...`) is not retried. `AzAPICall` throws "Error - check uri" at once, as it does for a URI that does not start with `https://`, whatever `unhandledErrorAction` is.
   - `AzAPICallBatch` rejects such a request during validation, before anything is sent.
+- **Writes do not follow a next page link:** when the answer to a `PUT`, `PATCH` or `DELETE` contained a `nextLink`, 1.4.2 sent the same write to that address.
+- **A write answered with a 2xx status above 204** (for example 207) was taken for an error and sent 6 times; it now counts as a success.
 - **503 and 504 with an unknown error code are retried for reads:** a 503 or 504 whose JSON error body no rule handled was an unhandled error. It is now retried like a 500, after all other rules had their turn, but only for reads:
   - `GET` and `HEAD`
   - the `POST`s that only read: Azure Resource Graph queries, Cost Management, Log Analytics and Kusto queries, the Microsoft Graph and ARM read-only actions, and `metrics:getBatch`
@@ -133,8 +135,8 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
 - **Kusto token refresh (backlog finding 9):** generic token errors on Kusto now refresh the token of the target cluster.
 - **OIDC token exchange uses POST (backlog finding 1):** the GitHub Actions and Azure DevOps fallback sent the token request as GET.
 - **No stale state between attempts:** status, error body and exception are reset for each attempt. A 401 followed by a 503 with an empty body no longer triggers a second token refresh.
-- **A denied access test ends at once:** with `-validateAccess`, a 403 returns `failed` after one request, whatever its error code. Microsoft Graph answers some denied requests with the code `UnknownError`, which was retried 15 times (2 minutes). Calls without `-validateAccess` still retry that code.
-- **A Policy compliance summary** (`policyStates/latest/summarize`) that fails with a 503 or 504 without an error code, or gets no answer, is tried twice more before it counts as `ResponseTooLarge`.
+- **A denied access test ends at once:** with `-validateAccess`, a 403 returns `failed` after one request, whatever its error code and also when its body is not JSON. Microsoft Graph answers some denied requests with the code `UnknownError`, which was retried 15 times (2 minutes). Calls without `-validateAccess` still retry that code.
+- **A Policy compliance summary** (`policyStates/latest/summarize`) that times out, or fails with a 503 or 504 without a body or without an error code in its JSON body, is tried twice more before it counts as `ResponseTooLarge`. Closed connections and bodies that are not JSON are retried as for any other read (7 requests in all) and then end per `unhandledErrorAction`.
 - **Request bodies are cut to 200 characters in the log:** from the fourth try on, and in the task name of a call without `-currentTask`, the whole body was logged, which could be megabytes and hold sensitive data. With `DebugAzAPICall` the whole body is still logged.
 - Removes a leftover `Write-Host` that printed the error body of `OperationNotAllowed` throttling responses.
 - **Smaller fixes** (all also in 1.4.2, except where noted):
@@ -192,7 +194,8 @@ All items of the 1.4.2 backlog (`CHANGE_SUMMARY_1.4.1-1.4.2.md`) are resolved.
 For testers of the first preview. The sections above describe what changed since 1.4.2.
 
 - A write that gets no HTTP response is sent once; `preview1` sent it up to 7 times.
-- With `-validateAccess`, a 403 is not retried. A denial by a deny assignment is not retried. A Policy compliance summary is tried again on a 503 or 504 without an error code.
+- A write answered with a 2xx status above 204 is not sent again, and a `PUT`, `PATCH` or `DELETE` does not follow a next page link.
+- With `-validateAccess`, a 403 is not retried. A denial by a deny assignment is not retried. A Policy compliance summary is tried again after a time-out, and on a 503 or 504 without an error code.
 - New, off by default: a request timeout.
 - Request bodies are cut in the log, tracking timestamps have milliseconds, and `initAzAPICall` starts faster.
 - `AzAPICallBatch`: after an envelope found a quota throttled or the token expired, the requests concerned in later envelopes wait; `preview1` still sent them in the same round.

@@ -227,6 +227,7 @@ function AzAPICallBatch {
             DuplicateLinkRestarts = 0
             ForceSingle           = $false
             NotBeforeTicks        = [long]0
+            FirstThrottledRound   = 0
             RetryState            = @{ AuthorizationFailed = 0; TokenRefresh = 0; Throttle = 0; ThrottleWaitSeconds = 0.0 }
             Done                  = $false
         }
@@ -368,7 +369,7 @@ function AzAPICallBatch {
         $itemResult = $results[$workItem.Id]
         if ($null -ne $callInfo.StatusCode) { $itemResult.StatusCode = $callInfo.StatusCode }
         #as in the envelope route: an error object whenever the last answer was not a success, or the request did not succeed
-        $lastAnswerFailed = $null -ne $callInfo.StatusCode -and $callInfo.StatusCode -notin 200..204
+        $lastAnswerFailed = $null -ne $callInfo.StatusCode -and $callInfo.StatusCode -notin 200..204 -and -not ($callInfo.Outcome -eq 'Success' -and $callInfo.StatusCode -in 205..299)
         if ($callInfo.ErrorBody -or $callInfo.Reason -or $lastAnswerFailed -or $callInfo.Outcome -in @('Failed', 'Skipped', 'Returned')) {
             setItemError -workItem $workItem -statusCode $callInfo.StatusCode -errorBody $callInfo.ErrorBody -message $callInfo.Reason
         }
@@ -484,6 +485,24 @@ function AzAPICallBatch {
         return $headerTable
     }
 
+    function shareThrottleBudget {
+        #a request used up its throttle budget, and no request on its quota succeeded while it waited: the other requests on this
+        #quota waited just as long (for the quota, unsent), so they take over the used budget. Each is sent once more; throttled
+        #again, it ends at once. Otherwise every envelope would start the whole wait anew, one after the other
+        param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][string]$endpoint)
+        if (-not $useSharedCooldown) { return }
+        $throttleScope = azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint $endpoint
+        #once per round and quota is enough (and looking through all requests for each one would take long)
+        if ([int]$scopeSuccessRound[$throttleScope] -ge $workItem.FirstThrottledRound -or $scopeBudgetSharedRound[$throttleScope] -eq $round) { return }
+        $scopeBudgetSharedRound[$throttleScope] = $round
+        foreach ($otherItem in $workItems) {
+            if ($otherItem.Done -or $otherItem -eq $workItem -or (getRouteEndpoint -route (getRoute -workItem $otherItem)) -ne $endpoint) { continue }
+            if ((azAPICallGetThrottleScope -Uri $otherItem.Uri -Method $otherItem.Method -TargetEndpoint $endpoint) -ne $throttleScope) { continue }
+            $otherItem.RetryState.Throttle = [Math]::Max($otherItem.RetryState.Throttle, $workItem.RetryState.Throttle)
+            $otherItem.RetryState.ThrottleWaitSeconds = [Math]::Max($otherItem.RetryState.ThrottleWaitSeconds, $workItem.RetryState.ThrottleWaitSeconds)
+        }
+    }
+
     function processItemResponse {
         #one item of a $batch response, handled like AzAPICall handles one response
         param ([Parameter(Mandatory)][hashtable]$workItem, [Parameter(Mandatory)][int]$status, $headers, $body, [Parameter(Mandatory)][string]$endpoint)
@@ -498,6 +517,11 @@ function AzAPICallBatch {
             $workItem.RetryState.TokenRefresh = 0
             $workItem.RetryState.Throttle = 0
             $workItem.RetryState.ThrottleWaitSeconds = 0.0
+            $workItem.FirstThrottledRound = 0
+            $tokenRefreshCount[$endpoint] = 0
+            if ($useSharedCooldown) {
+                $scopeSuccessRound[(azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint $endpoint)] = $round
+            }
             if ($workItem.IsResourceGraph -and $useSharedCooldown) {
                 #Azure Resource Graph quota used up: wait for its reset instead of sending queries that would be throttled
                 $quotaHeaders = convertHeaders -headers $headers
@@ -592,8 +616,8 @@ function AzAPICallBatch {
         }
         setItemError -workItem $workItem -statusCode $status -errorBody $catchResult
 
-        #throttling (429, 529) with a body that is not JSON goes to the error handler, as in AzAPICall
-        if ($nonJsonError -and $status -ne 429 -and $status -ne 529) {
+        #throttling (429, 529) and a denied access test (403) with a body that is not JSON go to the error handler, as in AzAPICall
+        if ($nonJsonError -and $status -ne 429 -and $status -ne 529 -and -not ($workItem.ValidateAccess -and $status -eq 403)) {
             #as AzAPICall's unexpected-error path: up to 6 retries after 1, 1, 2, 4, 8, 16 seconds
             $workItem.UnexpectedErrorCount++
             if ($workItem.UnexpectedErrorCount -lt 7) {
@@ -650,11 +674,14 @@ function AzAPICallBatch {
             if ($handlerResponse.throttled -or $status -eq 429) {
                 $workItem.RetryState.Throttle++
                 $workItem.RetryState.ThrottleWaitSeconds += $waitSeconds
+                if ($workItem.FirstThrottledRound -eq 0) { $workItem.FirstThrottledRound = $round }
                 if ($throttleSettings.maxThrottleRetries -gt 0 -and $workItem.RetryState.Throttle -gt $throttleSettings.maxThrottleRetries) {
+                    shareThrottleBudget -workItem $workItem -endpoint $endpoint
                     stopOrFail -workItem $workItem -reason "throttle budget exhausted (maxThrottleRetries $($throttleSettings.maxThrottleRetries) reached)"
                     return
                 }
                 if ($throttleSettings.maxThrottleWaitSeconds -gt 0 -and $workItem.RetryState.ThrottleWaitSeconds -gt $throttleSettings.maxThrottleWaitSeconds) {
+                    shareThrottleBudget -workItem $workItem -endpoint $endpoint
                     stopOrFail -workItem $workItem -reason "throttle budget exhausted (cumulative throttle wait would exceed maxThrottleWaitSeconds $($throttleSettings.maxThrottleWaitSeconds))"
                     return
                 }
@@ -674,8 +701,13 @@ function AzAPICallBatch {
                 stopOrFail -workItem $workItem -reason "token refresh budget exhausted ($tokenRefreshLimit refreshes, $endpoint)"
                 return
             }
-            $null = $tokenRefreshEndpoints.Add($endpoint)
+            if ([int]$tokenRefreshCount[$endpoint] -ge $tokenRefreshLimit) {
+                #the budget counts for the endpoint: the requests of other envelopes were sent with the same rejected tokens
+                stopOrFail -workItem $workItem -reason "token refresh budget exhausted ($tokenRefreshLimit refreshes, $endpoint; no request succeeded since)"
+                return
+            }
             $workItem.NotBeforeTicks = $nowTicks + [long]([double]$handlerResponse.retryAfterSeconds * [TimeSpan]::TicksPerSecond)
+            $tokenRefreshNotBefore[$endpoint] = [Math]::Max([long]$tokenRefreshNotBefore[$endpoint], $workItem.NotBeforeTicks)
             return
         }
         if ($action -eq 'return') {
@@ -951,7 +983,10 @@ function AzAPICallBatch {
     #endregion helpers
 
     #region scheduler: rounds until every request is done
-    $tokenRefreshEndpoints = [System.Collections.Generic.HashSet[string]]::new()
+    $tokenRefreshNotBefore = @{}    #endpoint -> UTC ticks: its token was rejected; requested again, and its requests sent, from then on
+    $tokenRefreshCount = @{}        #endpoint -> token requests since the last success
+    $scopeSuccessRound = @{}        #quota scope -> round of the last success
+    $scopeBudgetSharedRound = @{}   #quota scope -> round in which its used-up throttle budget was last passed on
     $round = 0
     while ($true) {
         $pending = @($workItems | Where-Object { -not $_.Done })
@@ -968,6 +1003,9 @@ function AzAPICallBatch {
                 $throttleScope = azAPICallGetThrottleScope -Uri $workItem.Uri -Method $workItem.Method -TargetEndpoint $itemEndpoint
                 $waitMilliseconds = [Math]::Max($waitMilliseconds, (azAPICallThrottle -AzAPICallConfiguration $AzAPICallConfiguration -scope $throttleScope))
             }
+            if ($itemEndpoint -and $tokenRefreshNotBefore.ContainsKey($itemEndpoint)) {
+                $waitMilliseconds = [Math]::Max($waitMilliseconds, [Math]::Ceiling(($tokenRefreshNotBefore[$itemEndpoint] - $nowTicks) / [TimeSpan]::TicksPerMillisecond))
+            }
             if ($waitMilliseconds -le 0) { $null = $ready.Add($workItem) }
             elseif ($waitMilliseconds -lt $earliestWaitMilliseconds) { $earliestWaitMilliseconds = $waitMilliseconds }
         }
@@ -979,11 +1017,13 @@ function AzAPICallBatch {
         }
 
         $round++
-        foreach ($endpoint in $tokenRefreshEndpoints) {
+        foreach ($endpoint in @($tokenRefreshNotBefore.Keys)) {
+            if ($tokenRefreshNotBefore[$endpoint] -gt $nowTicks) { continue }
             Logging -preventWriteOutput $true -logMessage "$azAPICallBatchInfo $currentTask - requesting new bearer token ($endpoint)"
             $null = createBearerToken -targetEndPoint $endpoint -AzAPICallConfiguration $AzAPICallConfiguration
+            $tokenRefreshCount[$endpoint] = [int]$tokenRefreshCount[$endpoint] + 1
+            $tokenRefreshNotBefore.Remove($endpoint)
         }
-        $tokenRefreshEndpoints.Clear()
 
         foreach ($routeGroup in @($ready | Group-Object -Property { getRoute -workItem $_ })) {
             $groupItems = @($routeGroup.Group)
@@ -1012,8 +1052,8 @@ function AzAPICallBatch {
             for ($offset = 0; $offset -lt $groupItems.Count; $offset += $chunkSize) {
                 $chunk = @($groupItems[$offset..([Math]::Min($offset + $chunkSize, $groupItems.Count) - 1)])
                 #an earlier envelope of this round may have changed what is ready:
-                #- its token was rejected: the remaining requests wait for the next round, which requests the token first
-                if ($tokenRefreshEndpoints.Contains($routeEndpoint)) { break }
+                #- its token was rejected: the remaining requests wait, too, until it is requested again
+                if ($tokenRefreshNotBefore.ContainsKey($routeEndpoint)) { break }
                 #- a quota is cooling down (throttled, or the Azure Resource Graph quota is used up): its requests wait for a later
                 #  round instead of being sent into it; requests on other quotas are sent
                 if ($useSharedCooldown) {
