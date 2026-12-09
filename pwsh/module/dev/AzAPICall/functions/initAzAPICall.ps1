@@ -235,7 +235,8 @@
     }
 
     $userInformation = testUserType -AzApiCallConfiguration $AzAPICallConfiguration
-    if ($userInformation -ne 'n/a') {
+    #'n/a' (not a user) or 'unknown' (the user may not read its own object)
+    if ($userInformation -isnot [string]) {
         $AzApiCallConfiguration['htParameters'].userType = $userInformation.userType
         $AzApiCallConfiguration['htParameters'].userObjectId = $userInformation.id
     }

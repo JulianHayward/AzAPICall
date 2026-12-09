@@ -122,6 +122,18 @@
             }
         }
         catch {
+            #a failed Invoke-RestMethod keeps its request in the error (also in $Error): remove the Authorization header and the body,
+            #which holds the client assertion, as AzAPICall does for its own requests
+            $removeRequestSecrets = {
+                param($errorRecord)
+                foreach ($requestMessage in @($errorRecord.TargetObject, $errorRecord.Exception.Response.RequestMessage)) {
+                    if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
+                        $null = $requestMessage.Headers.Remove('Authorization')
+                        $requestMessage.Content = $null
+                    }
+                }
+            }
+
             function createBearerTokenFromLoginEndPoint {
                 param (
                     [Parameter(Mandatory)]
@@ -157,6 +169,7 @@
                     $bearerToken = Invoke-RestMethod $loginUri -Method POST -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop -Debug:$false
                 }
                 catch {
+                    & $removeRequestSecrets $_
                     Logging -preventWriteOutput $true -logMessage " -ERROR: OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'" -logMessageWriteMethod 'Error'
                     throw "Error - OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'"
                 }
@@ -179,7 +192,14 @@
 
                         $audience = ($AzApiCallConfiguration['azAPIEndpointUrls']).TokenExchangeAudience
                         $url = '{0}&audience={1}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_URL, $audience
-                        $gitHubJWT = Invoke-RestMethod $url -Headers @{Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } -Debug:$false
+                        try {
+                            $gitHubJWT = Invoke-RestMethod $url -Headers @{Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } -ErrorAction Stop -Debug:$false
+                        }
+                        catch {
+                            & $removeRequestSecrets $_
+                            Logging -preventWriteOutput $true -logMessage '-ERROR: OIDC GH - Could not get OIDC token from GitHub' -logMessageWriteMethod 'Error'
+                            throw 'Error - OIDC GH - Could not get OIDC token from GitHub'
+                        }
 
                         $createBearerTokenFromLoginEndPointSplat = @{
                             'TokenRequestEndPoint'   = $tokenRequestEndPoint
@@ -235,6 +255,7 @@
                             $oidcToken = (Invoke-RestMethod @InvokeSplat).oidcToken
                         }
                         catch {
+                            & $removeRequestSecrets $_
                             Logging -preventWriteOutput $true -logMessage '-ERROR: OIDC ADO - Could not get OIDC token from Azure DevOps' -logMessageWriteMethod 'Error'
                             throw 'Error - OIDC ADO - Could not get OIDC token from Azure DevOps'
                         }

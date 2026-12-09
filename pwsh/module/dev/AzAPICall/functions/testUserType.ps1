@@ -14,8 +14,14 @@ function testUserType {
         $checkUserType = AzAPICall -AzAPICallConfiguration $AzAPICallConfiguration -uri $uri -method $method -listenOn 'Content' -currentTask $currentTask
         $userType = $checkUserType
 
-        Logging -preventWriteOutput $true -logMessage "  AAD UserType: $($userType.userType); AAD identityId: $($userType.id)" -logMessageForegroundColor 'Yellow'
-        Logging -preventWriteOutput $true -logMessage '  AAD UserType check succeeded' -logMessageForegroundColor 'Green'
+        if ($userType -is [string]) {
+            #'unknown': the user may not read its own object (see the error rules)
+            Logging -preventWriteOutput $true -logMessage "  AAD UserType: $userType" -logMessageForegroundColor 'Yellow'
+        }
+        else {
+            Logging -preventWriteOutput $true -logMessage "  AAD UserType: $($userType.userType); AAD identityId: $($userType.id)" -logMessageForegroundColor 'Yellow'
+            Logging -preventWriteOutput $true -logMessage '  AAD UserType check succeeded' -logMessageForegroundColor 'Green'
+        }
     }
     return $userType
 }

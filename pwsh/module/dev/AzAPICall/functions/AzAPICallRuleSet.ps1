@@ -494,7 +494,7 @@ function AzAPICallErrorHandler {
 
     }
 
-    elseif ($currentTask -eq 'Checking AAD UserType' -and $catchResult.error.code -like '*Authorization_RequestDenied*') {
+    elseif ($currentTask -eq 'Check AAD UserType' -and $catchResult.error.code -like '*Authorization_RequestDenied*') {
         Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - (plain : $catchResult) - AzAPICall: cannot get the executing user´s userType information (member/guest) - return 'unknown'"
         $response = @{
             action    = 'return' #break or return or returnCollection
