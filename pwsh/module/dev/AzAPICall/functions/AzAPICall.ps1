@@ -372,7 +372,10 @@ function AzAPICall {
             $rawException = $_
             #the exception keeps the request it was thrown for, including the bearer token: remove the token at once (the exception
             #stays in $Error and is kept in the API call tracking, which callers export, for example with ConvertTo-Json)
-            foreach ($requestMessage in @($rawException.TargetObject, $rawException.Exception.Response.RequestMessage)) {
+            #only an HttpResponseException has a Response (Set-StrictMode would stop at the property of another exception)
+            $requestMessages = @($rawException.TargetObject)
+            if ($rawException.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException] -and $rawException.Exception.Response) { $requestMessages += $rawException.Exception.Response.RequestMessage }
+            foreach ($requestMessage in $requestMessages) {
                 if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
                     $null = $requestMessage.Headers.Remove('Authorization')
                 }

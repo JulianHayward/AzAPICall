@@ -235,13 +235,16 @@
     }
 
     $userInformation = testUserType -AzApiCallConfiguration $AzAPICallConfiguration
-    #'n/a' (not a user) or 'unknown' (the user may not read its own object)
+    #a text: 'n/a' (not a user), 'unknown' (the user may not read its own object), or an answer that is no user object
     if ($userInformation -isnot [string]) {
         $AzApiCallConfiguration['htParameters'].userType = $userInformation.userType
         $AzApiCallConfiguration['htParameters'].userObjectId = $userInformation.id
     }
+    elseif ($userInformation -eq 'n/a') {
+        $AzApiCallConfiguration['htParameters'].userType = 'n/a'
+    }
     else {
-        $AzApiCallConfiguration['htParameters'].userType = $userInformation
+        $AzApiCallConfiguration['htParameters'].userType = 'unknown'
     }
 
     getARMLocations -AzApiCallConfiguration $AzAPICallConfiguration

@@ -33,4 +33,9 @@ If the issue is confirmed, we will release a patch as soon as possible likely wi
 
 - A confirmed vulnerability gets a GitHub Security Advisory in this repository (tab **Security** > **Advisories**), published together with the fixed version - with a CVE when warranted and credit to the reporter (unless you prefer not to be named).
 - The fixed version is published on the [PowerShell Gallery](https://www.powershellgallery.com/packages/AzAPICall). Its entry in the release notes (`CHANGE_SUMMARY_<from>-<to>.md` in this repository) starts with **Security** and links the advisory once it is published.
-- The PowerShell Gallery has no vulnerability alerts, and Dependabot does not cover PowerShell modules. Keep AzAPICall current with `Update-Module AzAPICall` (add `-AllowPrerelease` while a fix is only in a prerelease such as `2.1.0-preview2`); tools that pin a version (`Install-Module -RequiredVersion`) need to move their pin to the fixed version.
+- The PowerShell Gallery has no vulnerability alerts, and Dependabot does not cover PowerShell modules. Keep AzAPICall current with `Update-Module AzAPICall` (add `-AllowPrerelease` while a fix is only in a prerelease such as `2.1.0-preview3`); tools that pin a version (`Install-Module -RequiredVersion`) need to move their pin to the fixed version.
+
+## Tokens in your script
+
+- `$azAPICallConf` holds every token AzAPICall has requested (`htBearerAccessToken`). Don't write the configuration out as a whole (`ConvertTo-Json`, `Export-Clixml`, a log or a transcript); export `$azAPICallConf['arrayAPICallTracking']` instead.
+- A call that fails before it starts, for example with a wrong parameter value, keeps its parameters in the error in `$Error`, the configuration included. Don't export `$Error` with a large `-Depth`.

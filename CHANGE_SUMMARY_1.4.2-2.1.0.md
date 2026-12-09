@@ -138,8 +138,8 @@ Batching saves HTTP round trips, not quota: every request inside an envelope cou
   - Kusto 401 keeps its limit of 7.
 - **Kusto token refresh (backlog finding 9):** generic token errors on Kusto now refresh the token of the target cluster.
 - **OIDC token exchange uses POST (backlog finding 1):** the GitHub Actions and Azure DevOps fallback sent the token request as GET.
-- **Security - no secrets kept from a failed OIDC request:** when a request of the GitHub Actions or Azure DevOps fallback failed, the error in `$Error` kept the request, including its `Authorization` header (`ACTIONS_ID_TOKEN_REQUEST_TOKEN` or `SYSTEM_ACCESSTOKEN`) or the client assertion. Both are now removed. A failed request for the GitHub token also ends with a clear error message.
-- **A user who may not read its own object:** `initAzAPICall` stopped when Microsoft Graph denied `GET /me`. The rule meant for this case never matched, because the task names differed. The user type is now `unknown`.
+- **Security - no secrets kept from a failed OIDC request:** when a request of the GitHub Actions or Azure DevOps fallback failed, the error in `$Error` kept the request, including its `Authorization` header (`ACTIONS_ID_TOKEN_REQUEST_TOKEN` or `SYSTEM_ACCESSTOKEN`). The header is now removed. The body (with the client assertion) can no longer be read from the request at that point. Each of these requests is tried up to 3 times on a temporary failure (no answer, 408, 429, 5xx); then it ends with a clear error message, also for the GitHub token, where the call used to go on without a token.
+- **A user who may not read its own object:** `initAzAPICall` stopped when Microsoft Graph denied `GET /me`. The rule meant for this case never matched, because the task names differed. The user type is now `unknown`; an answer that is no user object also gives `unknown`.
 - **No stale state between attempts:** status, error body and exception are reset for each attempt. A 401 followed by a 503 with an empty body no longer triggers a second token refresh.
 - **A denied access test ends at once:** with `-validateAccess`, a 403 returns `failed` after one request, whatever its error code and also when its body is not JSON. Microsoft Graph answers some denied requests with the code `UnknownError`, which was retried 15 times (2 minutes). Calls without `-validateAccess` still retry that code.
 - **A Policy compliance summary** (`policyStates/latest/summarize`) that times out, or fails with a 503 or 504 without a body or without an error code in its JSON body, is tried twice more before it counts as `ResponseTooLarge`. Closed connections and bodies that are not JSON are retried as for any other read (7 requests in all) and then end per `unhandledErrorAction`.
@@ -217,3 +217,6 @@ For testers of `preview2`.
 
 - A failed request of the OIDC fallback (GitHub Actions, Azure DevOps) no longer keeps its token in `$Error`. See [Fixes](#fixes).
 - `initAzAPICall` no longer stops for a user who may not read its own object in Microsoft Graph; the user type is then `unknown`.
+- The requests of the OIDC fallback are tried up to 3 times on a temporary failure.
+- `AzAPICallBatch`: stricter checks of ARM `/batch` results.
+- The `Authorization` header is also removed from errors without an HTTP answer when `Set-StrictMode` is on.

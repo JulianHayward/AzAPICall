@@ -122,14 +122,35 @@
             }
         }
         catch {
-            #a failed Invoke-RestMethod keeps its request in the error (also in $Error): remove the Authorization header and the body,
-            #which holds the client assertion, as AzAPICall does for its own requests
-            $removeRequestSecrets = {
-                param($errorRecord)
-                foreach ($requestMessage in @($errorRecord.TargetObject, $errorRecord.Exception.Response.RequestMessage)) {
-                    if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
-                        $null = $requestMessage.Headers.Remove('Authorization')
-                        $requestMessage.Content = $null
+            #sends a request of the OIDC fallback: up to 3 tries on a temporary failure (no answer, 408, 429, 5xx), then the error message.
+            #A failed Invoke-RestMethod keeps its request in the error (also in $Error): the Authorization header is removed at once, as
+            #AzAPICall does for its own requests. The request is already disposed then: its body can no longer be read, nor changed.
+            #-Debug:$false: with -Debug (or DebugPreference 'Continue'), Invoke-RestMethod would print the tokens
+            $invokeOidcRequest = {
+                param([hashtable]$requestParameters, [string]$errorMessage)
+                $maxTries = 3
+                for ($try = 1; $try -le $maxTries; $try++) {
+                    try {
+                        return Invoke-RestMethod @requestParameters -ErrorAction Stop -Debug:$false
+                    }
+                    catch {
+                        $errorRecord = $_
+                        $response = if ($errorRecord.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) { $errorRecord.Exception.Response }
+                        $requestMessages = @($errorRecord.TargetObject)
+                        if ($response) { $requestMessages += $response.RequestMessage }
+                        foreach ($requestMessage in $requestMessages) {
+                            if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
+                                $null = $requestMessage.Headers.Remove('Authorization')
+                            }
+                        }
+                        $statusCode = if ($response) { [int]$response.StatusCode } else { 0 }
+                        $isTemporary = $statusCode -eq 0 -or $statusCode -in @(408, 429) -or $statusCode -ge 500
+                        if (-not $isTemporary -or $try -eq $maxTries) {
+                            Logging -preventWriteOutput $true -logMessage " -ERROR: $errorMessage" -logMessageWriteMethod 'Error'
+                            throw "Error - $errorMessage"
+                        }
+                        Logging -preventWriteOutput $true -logMessage " $errorMessage - try $try of $maxTries failed ($(if ($statusCode) { $statusCode } else { 'no response' })); trying again"
+                        Start-Sleep -Seconds (2 * $try)
                     }
                 }
             }
@@ -164,15 +185,7 @@
                     throw "Error - OIDC - Unknown codeRunPlatform '$CodeRunPlatform'"
                 }
 
-                #Debug: with -Debug (or DebugPreference 'Continue'), Invoke-RestMethod would print the tokens
-                try {
-                    $bearerToken = Invoke-RestMethod $loginUri -Method POST -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop -Debug:$false
-                }
-                catch {
-                    & $removeRequestSecrets $_
-                    Logging -preventWriteOutput $true -logMessage " -ERROR: OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'" -logMessageWriteMethod 'Error'
-                    throw "Error - OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'"
-                }
+                $bearerToken = & $invokeOidcRequest @{ Uri = $loginUri; Method = 'POST'; Body = $body; ContentType = 'application/x-www-form-urlencoded' } "OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'"
 
                 <# Output the token
                 $payloadBearerToken = ($bearerToken.access_token -split '\.')[1]
@@ -192,14 +205,7 @@
 
                         $audience = ($AzApiCallConfiguration['azAPIEndpointUrls']).TokenExchangeAudience
                         $url = '{0}&audience={1}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_URL, $audience
-                        try {
-                            $gitHubJWT = Invoke-RestMethod $url -Headers @{Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } -ErrorAction Stop -Debug:$false
-                        }
-                        catch {
-                            & $removeRequestSecrets $_
-                            Logging -preventWriteOutput $true -logMessage '-ERROR: OIDC GH - Could not get OIDC token from GitHub' -logMessageWriteMethod 'Error'
-                            throw 'Error - OIDC GH - Could not get OIDC token from GitHub'
-                        }
+                        $gitHubJWT = & $invokeOidcRequest @{ Uri = $url; Headers = @{ Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } } 'OIDC GH - Could not get OIDC token from GitHub'
 
                         $createBearerTokenFromLoginEndPointSplat = @{
                             'TokenRequestEndPoint'   = $tokenRequestEndPoint
@@ -247,18 +253,8 @@
                                 'Authorization' = "Bearer $($env:SYSTEM_ACCESSTOKEN)"
                             }
                             'ContentType' = 'application/json'
-                            'ErrorAction' = 'Stop'
-                            'Debug'       = $false
                         }
-
-                        try {
-                            $oidcToken = (Invoke-RestMethod @InvokeSplat).oidcToken
-                        }
-                        catch {
-                            & $removeRequestSecrets $_
-                            Logging -preventWriteOutput $true -logMessage '-ERROR: OIDC ADO - Could not get OIDC token from Azure DevOps' -logMessageWriteMethod 'Error'
-                            throw 'Error - OIDC ADO - Could not get OIDC token from Azure DevOps'
-                        }
+                        $oidcToken = (& $invokeOidcRequest $invokeSplat 'OIDC ADO - Could not get OIDC token from Azure DevOps').oidcToken
                         #endregion get token
 
                         $createBearerTokenFromLoginEndPointSplat = @{

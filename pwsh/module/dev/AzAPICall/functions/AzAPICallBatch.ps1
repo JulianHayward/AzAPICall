@@ -880,6 +880,8 @@ function AzAPICallBatch {
     function invokeARMBatchPolling {
         #polls an asynchronous ARM /batch result (202 + Location); returns @{ Items } or @{ Failure }
         param ([Parameter(Mandatory)][string]$location, $retryAfter, [Parameter(Mandatory)][double]$timeoutSeconds)
+        $linkIssue = azAPICallGetNextLinkIssue -uri "$armUrl/batch?api-version=2020-06-01" -nextUri $location -method 'GET' -AzAPICallConfiguration $AzAPICallConfiguration
+        if ($linkIssue) { return @{ Failure = "polling location not followed: $linkIssue" } }
         $waitedSeconds = 0.0
         $firstWait = 2.0
         $retryAfterNumber = 0.0
@@ -913,6 +915,8 @@ function AzAPICallBatch {
             while ($true) {
                 foreach ($item in @($pageContent.value) + @($pageContent.responses)) { if ($null -ne $item) { $null = $items.Add($item) } }
                 if (-not $pageContent.nextLink -or $pageCount -ge 50) { break }
+                $linkIssue = azAPICallGetNextLinkIssue -uri $location -nextUri $pageContent.nextLink -method 'GET' -AzAPICallConfiguration $AzAPICallConfiguration
+                if ($linkIssue) { return @{ Failure = "result page not followed: $linkIssue" } }
                 $pageCount++
                 $page = getRawResponseParts -response (AzAPICall @pollCall -uri $pageContent.nextLink)
                 if ($page.Status -ne 200 -or $null -eq $page.Content) { return @{ Failure = "result page returned $(if ($page.Status) { $page.Status } else { 'no response' })" } }

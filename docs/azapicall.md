@@ -133,4 +133,6 @@ createBearerToken -AzAPICallConfiguration $azAPICallConf -targetEndPoint 'Storag
 $token = $azAPICallConf['htBearerAccessToken'].Storage
 ```
 
+> **Don't export the configuration.** `$azAPICallConf` holds every token it has requested. Writing it out as a whole, for example with `ConvertTo-Json` or `Export-Clixml`, or into a log, writes the tokens too.
+
 For Azure Data Explorer, also pass the cluster: `-targetEndPoint Kusto -TargetCluster 'https://<cluster>.<region>.kusto.windows.net'`.

@@ -56,6 +56,8 @@ $azAPICallConf['arrayAPICallTracking'][0] | ConvertTo-Json -Depth 3
 
 > **Keep `-Depth` low.** After a failed request, `RawException` holds the PowerShell error. Converting it with `-Depth 10` can take minutes.
 
+> **Export the tracking, not the configuration.** `$azAPICallConf` also holds the tokens; write out `$azAPICallConf['arrayAPICallTracking']` only.
+
 How long do your requests take?
 
 ```powershell
