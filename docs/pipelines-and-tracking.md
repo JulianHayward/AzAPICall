@@ -15,7 +15,7 @@ If your service connection uses OIDC (workload identity federation), give the ta
     pwsh: true
     ScriptType: 'InlineScript'
     Inline: |
-      Install-Module -Name AzAPICall -RequiredVersion '2.1.0-preview2' -AllowPrerelease -Force -ErrorAction Stop
+      Install-Module -Name AzAPICall -RequiredVersion '2.1.0-preview3' -AllowPrerelease -Force -ErrorAction Stop
       $azAPICallConf = initAzAPICall
       # your calls
 ```

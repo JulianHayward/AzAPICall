@@ -2,7 +2,7 @@
 
 2.1.0 is the first release after 1.4.2. Version 2.0.0 was not published on its own; its changes are part of this summary.
 
-AzAPICall 2.1.0 is published first as a prerelease, currently `2.1.0-preview2`, on the PowerShell Gallery: `Install-Module -Name AzAPICall -AllowPrerelease`, or `-RequiredVersion '2.1.0-preview2' -AllowPrerelease` to pin it. If you tested the first preview, see [Changes since 2.1.0-preview1](#changes-since-210-preview1). Without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
+AzAPICall 2.1.0 is published first as a prerelease, currently `2.1.0-preview3`, on the PowerShell Gallery: `Install-Module -Name AzAPICall -AllowPrerelease`, or `-RequiredVersion '2.1.0-preview3' -AllowPrerelease` to pin it. If you tested a preview, see [Changes since 2.1.0-preview1](#changes-since-210-preview1) and [Changes since 2.1.0-preview2](#changes-since-210-preview2). Without `-AllowPrerelease`, `Install-Module` and `Update-Module` install 1.4.2.
 
 - **Throttling:** `Retry-After` is honoured, throttled requests share their wait per quota (also across `ForEach-Object -Parallel` runspaces), and every call has a retry budget.
 - **New `AzAPICallBatch`:** many requests in one call, sent as Microsoft Graph `$batch` and, opt-in, ARM `/batch` envelopes.
@@ -212,6 +212,8 @@ For testers of the first preview. The sections above describe what changed since
 - `throttleSettings.maxWaitSeconds = 0` means no limit; in `preview1`, a throttled request was then retried without a wait, for ever.
 
 ## Changes since 2.1.0-preview2
+
+For testers of `preview2`.
 
 - A failed request of the OIDC fallback (GitHub Actions, Azure DevOps) no longer keeps its token in `$Error`. See [Fixes](#fixes).
 - `initAzAPICall` no longer stops for a user who may not read its own object in Microsoft Graph; the user type is then `unknown`.
