@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How AzAPICall works</title>
+<style>
+  /* colours, font, corners and shadows: the design tokens of the Azure Governance Visualizer portal
+     (azadvertizer.net/azgovvizv4/css/azgovviz-portal_001_001.css), copied so that this page does not depend on them */
+  :root {
+    --az-font:"Segoe UI", "Segoe UI Web (West European)", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --az-radius:4px; --az-topbar-h:40px;
+    --az-shadow-8:0 0.6px 1.8px rgba(0,0,0,.10), 0 3.2px 7.2px rgba(0,0,0,.13);
+    --az-topbar-bg:#1b1a19; --az-topbar-fg:#ffffff; --az-page-bg:#f3f2f1; --az-card-bg:#ffffff; --az-border:#e1dfdd; --az-border-strong:#c8c6c4;
+    --az-text:#323130; --az-text-secondary:#605e5c; --az-hover:#f3f2f1; --az-pressed:#edebe9; --az-accent:#0078d4; --az-error:#a4262c;
+    color-scheme:light;
+  }
+  :root[data-theme=dark] {
+    --az-topbar-bg:#0f0f0f; --az-page-bg:#1b1a19; --az-card-bg:#252423; --az-border:#484644; --az-border-strong:#605e5c;
+    --az-text:#f3f2f1; --az-text-secondary:#c8c6c4; --az-hover:#323130; --az-pressed:#3b3a39; --az-accent:#2899f5; --az-error:#f1707b;
+    color-scheme:dark;
+  }
+  *, *::before, *::after { box-sizing:border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; }
+  body { display:flex; flex-direction:column; background:var(--az-page-bg); color:var(--az-text); font:13px/1.4 var(--az-font); }
+  button { font:inherit; color:inherit; background:transparent; border:0; border-radius:var(--az-radius); cursor:pointer; }
+  button:focus-visible { outline:2px solid var(--az-accent); outline-offset:1px; }
+  .topbar { display:flex; align-items:center; gap:8px; min-height:var(--az-topbar-h); padding:0 12px 0 16px; background:var(--az-topbar-bg); color:var(--az-topbar-fg); }
+  h1 { margin:0; font-size:15px; font-weight:600; letter-spacing:.1px; white-space:nowrap; }
+  #intro { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; opacity:.75; }
+  #home { margin-left:auto; flex:0 0 auto; padding:6px 10px; border-radius:var(--az-radius); color:inherit; font-size:12px; text-decoration:none; }
+  #home:hover { background:rgba(255,255,255,.12); }
+  #home:focus-visible { outline:2px solid var(--az-accent); outline-offset:-2px; }
+  #theme { flex:0 0 auto; display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 10px; font-size:12px; white-space:nowrap; }
+  #theme:hover { background:rgba(255,255,255,.12); }
+  #theme svg { width:16px; height:16px; fill:currentColor; }
+  .subbar { display:flex; flex-wrap:wrap; align-items:center; gap:0 24px; padding:0 16px; background:var(--az-card-bg); border-bottom:1px solid var(--az-border); }
+  [role=tablist] { display:flex; flex-wrap:wrap; margin-left:-10px; }
+  [role=tab] { position:relative; height:40px; padding:0 10px; color:var(--az-text-secondary); border-radius:0; }
+  [role=tab]:hover { background:var(--az-hover); color:var(--az-text); }
+  [role=tab][aria-selected=true] { color:var(--az-text); font-weight:600; }
+  [role=tab][aria-selected=true]::after { content:""; position:absolute; left:10px; right:10px; bottom:0; height:2px; border-radius:2px; background:var(--az-accent); }
+  [role=tab]:focus-visible { outline-offset:-2px; }
+  #legend { list-style:none; display:flex; flex-wrap:wrap; gap:4px 14px; margin:0 0 0 auto; padding:8px 0; font-size:12px; color:var(--az-text-secondary); }
+  #legend li { display:inline-flex; align-items:center; gap:6px; }
+  #legend i { width:14px; height:10px; border-radius:2px; border:1px solid; }
+  #stage { position:relative; flex:1; min-height:0; overflow:hidden; cursor:grab; touch-action:none; user-select:none; -webkit-user-select:none; background-image:radial-gradient(var(--az-border) 1px, transparent 1px); background-size:24px 24px; }
+  #stage.dragging { cursor:grabbing; }
+  #stage:focus-visible { outline:2px solid var(--az-accent); outline-offset:-2px; }
+  #world { position:absolute; left:0; top:0; transform-origin:0 0; }
+  #world svg { display:block; max-width:none !important; overflow:visible; }
+  .panel { position:absolute; z-index:2; background:var(--az-card-bg); border:1px solid var(--az-border); border-radius:var(--az-radius); box-shadow:var(--az-shadow-8); cursor:default; }
+  #about { left:16px; bottom:16px; max-width:min(340px, calc(100% - 32px)); margin:0; padding:10px 14px; pointer-events:none; }
+  #about small { display:block; margin-top:6px; font-size:12px; color:var(--az-text-secondary); }
+  #zoom { right:16px; bottom:16px; display:flex; align-items:center; padding:3px; }
+  #zoom button { min-width:32px; height:30px; padding:0 10px; }
+  #zoom button:hover { background:var(--az-hover); }
+  #zoom button:active { background:var(--az-pressed); }
+  #level { min-width:46px; text-align:center; font-size:12px; color:var(--az-text-secondary); font-variant-numeric:tabular-nums; }
+  #map { right:16px; bottom:66px; padding:6px; cursor:pointer; overflow:hidden; line-height:0; touch-action:none; }
+  #map svg { display:block; max-width:none !important; pointer-events:none; }
+  #map.all { visibility:hidden; }
+  #view { position:absolute; border:2px solid var(--az-accent); background:color-mix(in srgb, var(--az-accent) 12%, transparent); border-radius:2px; pointer-events:none; }
+  #error { position:absolute; inset:20px; overflow:auto; white-space:pre-wrap; color:var(--az-error); }
+  @media (max-width:720px) { #map, #about small { display:none; } #legend { margin-left:0; } }
+</style>
+<script>(() => { let t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; try { t = localStorage.getItem('azapicall-theme') || t; } catch { /* storage blocked */ } document.documentElement.dataset.theme = t; })();</script>
+</head>
+<body>
+<header>
+  <div class="topbar">
+    <h1>How AzAPICall works</h1>
+    <small id="intro" title="Version 2.1.0. The diagrams leave out details such as debug output and special rules for single Azure services.">Version 2.1.0. The diagrams leave out details such as debug output and special rules for single Azure services.</small>
+    <a id="home" href="./">Documentation</a>
+    <button id="theme" type="button"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2a8 8 0 100 16 8 8 0 000-16zm0 1.2v13.6a6.8 6.8 0 010-13.6z"/></svg><span></span></button>
+  </div>
+  <div class="subbar">
+    <div role="tablist" aria-label="Views"></div>
+    <ul id="legend" aria-label="Legend"></ul>
+  </div>
+</header>
+<main id="stage" tabindex="0" aria-label="Diagram: drag to move, scroll to zoom">
+  <div id="world"></div>
+  <p id="about" class="panel"><span></span><small>Drag to move · scroll to zoom · 0 to fit</small></p>
+  <div id="map" class="panel" aria-hidden="true"><div id="view"></div></div>
+  <div id="zoom" class="panel">
+    <button type="button" data-do="out" aria-label="Zoom out">&minus;</button>
+    <span id="level" aria-live="polite"></span>
+    <button type="button" data-do="in" aria-label="Zoom in">+</button>
+    <button type="button" data-do="fit">Fit</button>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@12.4.1/dist/mermaid.min.js" integrity="sha384-z0cuOi4jvuyyFKlaE/uufTDT1IuX+FasUgwIYWcQpTQbzihEruzZs4waB7YMxREO" crossorigin="anonymous"></script>
+<script type="application/json" id="views">[{"id":"overview","title":"Overview","about":"You set up AzAPICall once, then call it as often as you like. It takes care of tokens, waits, retries and pages.","code":"flowchart TD\n    script([\u0022\u003cb\u003eYour script\u003c/b\u003e\u0022]):::entry\n\n    subgraph SETUP[\u0022Set up once\u0022]\n        direction LR\n        connect[\u0022\u003cb\u003e\u003cnobr\u003eConnect-AzAccount\u003c/nobr\u003e\u003c/b\u003e\u003cbr/\u003esign in to Azure\u0022]\n        init[\u0022\u003cb\u003einitAzAPICall\u003c/b\u003e\u003cbr/\u003echecks the Az context and\u003cbr/\u003efinds the endpoints of your cloud\u0022]\n        conf[(\u0022\u003cb\u003e$azAPICallConf\u003c/b\u003e\u003cbr/\u003etokens · endpoints · settings\u003cbr/\u003eshared waits · error rules · tracking\u0022)]:::data\n        connect --\u003e init --\u003e conf\n    end\n\n    subgraph CALL[\u0022Call as often as you like\u0022]\n        direction LR\n        batch[\u0022\u003cb\u003eAzAPICallBatch\u003c/b\u003e\u003cbr/\u003emany requests in one call\u0022]\n        single[\u0022\u003cb\u003eAzAPICall\u003c/b\u003e\u003cbr/\u003eone request\u0022]\n        batch -- \u0022uses\u0022 --\u003e single\n    end\n\n    subgraph CARE[\u0022What AzAPICall takes care of\u0022]\n        direction TB\n        tokens[\u0022\u003cb\u003eTokens\u003c/b\u003e\u003cbr/\u003egets and renews them\u0022]\n        waits[\u0022\u003cb\u003eThrottling\u003c/b\u003e\u003cbr/\u003ewaits as long as needed\u0022]:::wait\n        retries[\u0022\u003cb\u003eRetries\u003c/b\u003e\u003cbr/\u003erepeats what can be repeated\u0022]:::wait\n        pages[\u0022\u003cb\u003ePages\u003c/b\u003e\u003cbr/\u003ecollects all pages of a list\u0022]\n    end\n\n    subgraph APIS[\u0022Azure APIs\u0022]\n        direction TB\n        arm[\u0022Azure Resource Manager\u003cbr/\u003eResource Graph\u0022]:::azure\n        msgraph[\u0022Microsoft Graph\u0022]:::azure\n        stor[\u0022Storage\u0022]:::azure\n        logs[\u0022Log Analytics\u003cbr/\u003eAzure Data Explorer\u0022]:::azure\n        mon[\u0022Azure Monitor\u003cbr/\u003eingestion and metrics\u0022]:::azure\n    end\n\n    script --\u003e SETUP\n    SETUP -- \u0022goes into every call as\u003cbr/\u003e\u003cnobr\u003e-AzAPICallConfiguration\u003c/nobr\u003e\u0022 --\u003e CALL\n    CALL --\u003e CARE\n    CARE \u003c-- \u0022requests\u003cbr/\u003eand answers\u0022 --\u003e APIS\n    CARE --\u003e result([\u0022\u003cb\u003eYour result\u003c/b\u003e\u003cbr/\u003eready-to-use objects\u0022]):::good\n\n    classDef default fill:#deecf9,stroke:#0078d4,color:#323130\n    classDef entry fill:#0078d4,stroke:#005a9e,color:#ffffff\n    classDef ask fill:#ffffff,stroke:#605e5c,color:#323130\n    classDef wait fill:#fff4ce,stroke:#c19c00,color:#323130\n    classDef azure fill:#e0f2f2,stroke:#038387,color:#323130\n    classDef data fill:#efe3ff,stroke:#8a3ffc,color:#323130\n    classDef good fill:#dff6dd,stroke:#107c10,color:#323130\n    classDef bad fill:#fde7e9,stroke:#a4262c,color:#323130"},{"id":"azapicall","title":"AzAPICall","about":"The path of one request. Every retry and every next page goes through the loop again.","code":"flowchart TD\n    start([\u0022\u003cb\u003eAzAPICall\u003c/b\u003e\u003cbr/\u003e\u003cnobr\u003e-uri · -method\u003c/nobr\u003e · \u003cnobr\u003e-body · -listenOn\u003c/nobr\u003e\u0022]):::entry\n\n    subgraph PREPARE[\u00221 · Prepare\u0022]\n        uri{{\u0022Valid https address\u003cbr/\u003eof a known Azure API?\u0022}}:::ask\n        token[\u0022\u003cb\u003eTake the token for this API\u003c/b\u003e\u003cbr/\u003eor get one with createBearerToken\u0022]\n        cool[\u0022\u003cb\u003eWait if this quota is throttled\u003c/b\u003e\u003cbr/\u003euntil it is free again\u0022]:::wait\n    end\n\n    subgraph SEND[\u00222 · Send\u0022]\n        request[[\u0022\u003cb\u003e\u003cnobr\u003eInvoke-WebRequest\u003c/nobr\u003e\u003c/b\u003e\u003cbr/\u003ecalls the Azure API\u0022]]:::azure\n        track[(\u0022Add a record to\u003cbr/\u003e\u003cb\u003earrayAPICallTracking\u003c/b\u003e\u0022)]:::data\n    end\n\n    answer{{\u0022\u003cb\u003eWhat came back?\u003c/b\u003e\u0022}}:::ask\n\n    subgraph TROUBLE[\u00224 · Error\u0022]\n        errStatus{{\u0022\u003cnobr\u003e-listenOn\u003c/nobr\u003e\u003cbr/\u003eStatusCode?\u0022}}:::ask\n        skip{{\u0022Status listed in\u003cbr/\u003e\u003cnobr\u003e-skipOnErrorCode?\u003c/nobr\u003e\u0022}}:::ask\n        rules[[\u0022\u003cb\u003eError rules\u003c/b\u003e\u003cbr/\u003esee the view “Errors and retries”\u0022]]\n        safe{{\u0022Safe to send again?\u003cbr/\u003ea read, or it never left\u0022}}:::ask\n        action{{\u0022\u003cb\u003e\u003cnobr\u003e-unhandledErrorAction\u003c/nobr\u003e\u003c/b\u003e\u0022}}:::ask\n        number([\u0022\u003cb\u003eReturn the status number\u003c/b\u003e\u0022]):::good\n        known([\u0022\u003cb\u003eReturn a short text\u003c/b\u003e\u003cbr/\u003esuch as Request_ResourceNotFound\u0022]):::good\n    end\n\n    subgraph SUCCESS[\u00223 · Success\u0022]\n        json{{\u0022Is it JSON,\u003cbr/\u003eor from Storage?\u0022}}:::ask\n        collect[\u0022\u003cb\u003eCollect what \u003cnobr\u003e-listenOn\u003c/nobr\u003e asks for\u003c/b\u003e\u003cbr/\u003eValue · Content · ContentProperties\u003cbr/\u003eHeaders · Raw · StatusCode\u0022]\n        more{{\u0022Is there a next page?\u003cbr/\u003enot asked with \u003cnobr\u003e-noPaging\u003c/nobr\u003e\u0022}}:::ask\n        text([\u0022\u003cb\u003eReturn the text\u003c/b\u003e as it is\u0022]):::good\n        done([\u0022\u003cb\u003eReturn the result\u003c/b\u003e\u0022]):::good\n    end\n\n    again([\u0022\u003cb\u003eOnce more\u003c/b\u003e\u003cbr/\u003enext page, or after a wait or a new token\u0022]):::wait\n\n    start --\u003e attempt([\u0022\u003cb\u003eOne attempt\u003c/b\u003e\u0022]):::wait\n    attempt --\u003e uri\n    uri -- \u0022no\u0022 --\u003e badUri([\u0022\u003cb\u003eThrow an error\u003c/b\u003e\u003cbr/\u003enothing is sent\u0022]):::bad\n    uri -- \u0022yes\u0022 --\u003e token --\u003e cool --\u003e request --\u003e track --\u003e answer\n\n    answer -- \u0022no answer\u0022 --\u003e safe\n    answer -- \u0022error whose body\u003cbr/\u003eis not JSON:\u003cbr/\u003eup to 6 times\u0022 --\u003e again\n    answer -- \u0022error status\u0022 --\u003e errStatus\n    answer -- \u0022success (2xx)\u0022 --\u003e json\n\n    json -- \u0022no\u0022 --\u003e text\n    json -- \u0022yes\u0022 --\u003e collect --\u003e more\n    more -- \u0022no\u0022 --\u003e done\n    more -- \u0022yes\u0022 --\u003e again\n\n    errStatus -- \u0022yes\u0022 --\u003e number\n    errStatus -- \u0022no\u0022 --\u003e skip\n    skip -- \u0022no\u0022 --\u003e rules\n    rules -- \u0022known error\u0022 --\u003e known\n    rules -- \u0022temporary, or\u003cbr/\u003etoken expired\u0022 --\u003e again\n    rules -- \u0022no rule helps,\u003cbr/\u003eor limit reached\u0022 --\u003e action\n    safe -- \u0022yes, up to\u003cbr/\u003e5 or 6 times\u0022 --\u003e again\n    safe -- \u0022no\u0022 --\u003e action\n    again ==\u003e attempt\n\n    skip -- \u0022yes\u0022 --\u003e partial([\u0022\u003cb\u003eReturn what was\u003cbr/\u003ecollected so far\u003c/b\u003e\u0022]):::good\n    action -- \u0022Continue\u003cbr/\u003eContinueQuiet\u0022 --\u003e partial\n    action -- \u0022Stop\u0022 --\u003e stop([\u0022\u003cb\u003eThrow an error\u003c/b\u003e\u0022]):::bad\n\n    classDef default fill:#deecf9,stroke:#0078d4,color:#323130\n    classDef entry fill:#0078d4,stroke:#005a9e,color:#ffffff\n    classDef ask fill:#ffffff,stroke:#605e5c,color:#323130\n    classDef wait fill:#fff4ce,stroke:#c19c00,color:#323130\n    classDef azure fill:#e0f2f2,stroke:#038387,color:#323130\n    classDef data fill:#efe3ff,stroke:#8a3ffc,color:#323130\n    classDef good fill:#dff6dd,stroke:#107c10,color:#323130\n    classDef bad fill:#fde7e9,stroke:#a4262c,color:#323130"},{"id":"errors-and-retries","title":"Errors and retries","about":"The error rules are checked from top to bottom; the first one that fits decides. The limits are the defaults.","code":"flowchart TD\n    err([\u0022\u003cb\u003eThe API answers with an error\u003c/b\u003e\u0022]):::entry\n\n    r1{{\u0022Temporary server error?\u003cbr/\u003e500, 502, ServiceUnavailable, …\u0022}}:::ask\n    r2{{\u0022Token expired\u003cbr/\u003eor invalid?\u0022}}:::ask\n    r3{{\u0022Access test denied?\u003cbr/\u003e\u003cnobr\u003e-validateAccess\u003c/nobr\u003e\u0022}}:::ask\n    r4{{\u0022Permission missing?\u003cbr/\u003eAuthorizationFailed\u0022}}:::ask\n    r5{{\u0022Known error of\u003cbr/\u003ea certain API?\u0022}}:::ask\n    r6{{\u0022Throttled?\u003cbr/\u003e429, 529, TooManyRequests, …\u0022}}:::ask\n    r7{{\u0022Other 503 or 504,\u003cbr/\u003eand the request is a read?\u0022}}:::ask\n    r8{{\u0022No error code\u003cbr/\u003eand no message?\u0022}}:::ask\n\n    a1[\u0022\u003cb\u003eTry again\u003c/b\u003e up to 15 times\u003cbr/\u003ewaits 1, 2, 3, … seconds, or \u003cnobr\u003eRetry-After\u003c/nobr\u003e\u0022]:::wait\n    a2[\u0022\u003cb\u003eGet a new token and try again\u003c/b\u003e\u003cbr/\u003etwice in a row at most\u0022]:::wait\n    a3([\u0022\u003cb\u003eReturn \u0027failed\u0027\u003c/b\u003e\u0022]):::good\n    a4[\u0022\u003cb\u003eTry again\u003c/b\u003e up to 5 times\u003cbr/\u003enew roles can take a moment\u0022]:::wait\n    a5([\u0022\u003cb\u003eReturn a short text\u003c/b\u003e\u003cbr/\u003eRequest_ResourceNotFound,\u003cbr/\u003eSubscriptionCostDisabled, …\u0022]):::good\n    a6[\u0022\u003cb\u003eWait, then try again\u003c/b\u003e\u003cbr/\u003e\u003cnobr\u003eRetry-After\u003c/nobr\u003e of the API, or an estimate;\u003cbr/\u003e300 seconds at a time, 30 minutes in total\u0022]:::wait\n    a6b[(\u0022\u003cb\u003eThe wait is shared\u003c/b\u003e\u003cbr/\u003eall requests on this quota wait,\u003cbr/\u003ealso in parallel runspaces\u0022)]:::data\n    a7[\u0022\u003cb\u003eTry again\u003c/b\u003e up to 15 times\u0022]:::wait\n    a8[\u0022\u003cb\u003eTry again\u003c/b\u003e up to 5 times\u0022]:::wait\n\n    err --\u003e r1\n    r1 -- \u0022yes\u0022 --\u003e a1\n    r1 -- \u0022no\u0022 --\u003e r2\n    r2 -- \u0022yes\u0022 --\u003e a2\n    r2 -- \u0022no\u0022 --\u003e r3\n    r3 -- \u0022yes\u0022 --\u003e a3\n    r3 -- \u0022no\u0022 --\u003e r4\n    r4 -- \u0022yes\u0022 --\u003e a4\n    r4 -- \u0022no\u0022 --\u003e r5\n    r5 -- \u0022yes\u0022 --\u003e a5\n    r5 -- \u0022no\u0022 --\u003e r6\n    r6 -- \u0022yes\u0022 --\u003e a6 --- a6b\n    r6 -- \u0022no\u0022 --\u003e r7\n    r7 -- \u0022yes\u0022 --\u003e a7\n    r7 -- \u0022no\u0022 --\u003e r8\n    r8 -- \u0022yes\u0022 --\u003e a8\n\n    unhandled{{\u0022\u003cb\u003eNo rule fits, or a limit is reached\u003c/b\u003e\u003cbr/\u003e\u003cnobr\u003e-unhandledErrorAction\u003c/nobr\u003e\u0022}}:::ask\n    r8 -- \u0022no\u0022 --\u003e unhandled\n    unhandled -- \u0022Stop\u0022 --\u003e throwError([\u0022\u003cb\u003eThrow an error\u003c/b\u003e\u0022]):::bad\n    unhandled -- \u0022Continue\u003cbr/\u003eContinueQuiet\u0022 --\u003e partial([\u0022\u003cb\u003eReturn what was\u003cbr/\u003ecollected so far\u003c/b\u003e\u0022]):::good\n\n    classDef default fill:#deecf9,stroke:#0078d4,color:#323130\n    classDef entry fill:#0078d4,stroke:#005a9e,color:#ffffff\n    classDef ask fill:#ffffff,stroke:#605e5c,color:#323130\n    classDef wait fill:#fff4ce,stroke:#c19c00,color:#323130\n    classDef azure fill:#e0f2f2,stroke:#038387,color:#323130\n    classDef data fill:#efe3ff,stroke:#8a3ffc,color:#323130\n    classDef good fill:#dff6dd,stroke:#107c10,color:#323130\n    classDef bad fill:#fde7e9,stroke:#a4262c,color:#323130"},{"id":"azapicallbatch","title":"AzAPICallBatch","about":"Many requests in one call. Reads travel together where the API allows it; writes are always sent one by one.","code":"flowchart TD\n    start([\u0022\u003cb\u003eAzAPICallBatch\u003c/b\u003e\u003cbr/\u003e\u003cnobr\u003e-requests\u003c/nobr\u003e\u0022]):::entry\n    valid{{\u0022All requests\u003cbr/\u003evalid?\u0022}}:::ask\n    start --\u003e valid\n    valid -- \u0022yes\u0022 ---\u003e pending\n    valid -- \u0022no\u0022 --\u003e invalid([\u0022\u003cb\u003eThrow an error\u003c/b\u003e\u003cbr/\u003enothing is sent\u0022]):::bad\n\n    pending{{\u0022\u003cb\u003eNext round:\u003c/b\u003e\u003cbr/\u003erequests left?\u0022}}:::ask\n    ready[\u0022\u003cb\u003eTake the requests that are ready\u003c/b\u003e\u003cbr/\u003enone ready: wait for the next one\u0022]:::wait\n    route{{\u0022\u003cb\u003eHow does\u003cbr/\u003eeach one travel?\u003c/b\u003e\u0022}}:::ask\n    pending -- \u0022yes\u0022 --\u003e ready --\u003e route\n    pending -- \u0022no\u0022 --\u003e result([\u0022\u003cb\u003eThe results, by id\u003c/b\u003e\u003cbr/\u003eResult · Outcome · StatusCode · Error\u003cbr/\u003ePages · Tries · Via\u0022]):::good\n\n    subgraph ROUTES[\u0022The three routes\u0022]\n        graphBatch[[\u0022\u003cb\u003eMicrosoft Graph $batch\u003c/b\u003e\u003cbr/\u003eGraph reads, up to 20 together\u0022]]:::azure\n        armBatch[[\u0022\u003cb\u003eARM /batch\u003c/b\u003e\u003cbr/\u003eARM reads, up to 20 together\u003cbr/\u003eonly with \u003cnobr\u003e-enableARMBatch\u003c/nobr\u003e\u0022]]:::azure\n        single[[\u0022\u003cb\u003eAzAPICall\u003c/b\u003e\u003cbr/\u003ewrites and everything else,\u003cbr/\u003eone by one\u0022]]:::azure\n    end\n    route -- \u0022Graph read\u0022 --\u003e graphBatch\n    route -- \u0022ARM read\u0022 --\u003e armBatch\n    route -- \u0022other, or\u003cbr/\u003ealone in its group\u0022 --\u003e single\n\n    envelope{{\u0022Did the batch\u003cbr/\u003ework?\u0022}}:::ask\n    graphBatch --\u003e envelope\n    armBatch --\u003e envelope\n\n    item{{\u0022\u003cb\u003eEach answer in the batch\u003c/b\u003e\u003cbr/\u003epages and error rules\u003cbr/\u003eas in AzAPICall\u0022}}:::ask\n    envelope -- \u0022yes\u0022 --\u003e item\n\n    fallback[\u0022\u003cb\u003eSend its requests one by one\u003c/b\u003e\u003cbr/\u003eor let them fail with \u003cnobr\u003e-noFallback\u003c/nobr\u003e\u0022]:::wait\n    retry[\u0022\u003cb\u003ePut it in a later round\u003c/b\u003e\u0022]:::wait\n    outcome[\u0022\u003cb\u003eNote the outcome\u003c/b\u003e\u003cbr/\u003eSuccess · Returned · Skipped · Failed\u0022]\n    stop([\u0022\u003cb\u003eThrow an error\u003c/b\u003e\u003cbr/\u003eno results are returned\u0022]):::bad\n\n    envelope -- \u0022no\u0022 --\u003e fallback\n    item -- \u0022next page,\u003cbr/\u003eor try again\u0022 --\u003e retry\n    item -- \u0022done\u0022 --\u003e outcome\n    item -- \u0022unhandled,\u003cbr/\u003ewith Stop\u0022 --\u003e stop\n    single --\u003e outcome\n    single -- \u0022unhandled,\u003cbr/\u003ewith Stop\u0022 --\u003e stop\n\n    again([\u0022\u003cb\u003eEnd of the round\u003c/b\u003e\u0022]):::wait\n    fallback --\u003e again\n    retry --\u003e again\n    outcome --\u003e again\n    again ==\u003e pending\n\n    classDef default fill:#deecf9,stroke:#0078d4,color:#323130\n    classDef entry fill:#0078d4,stroke:#005a9e,color:#ffffff\n    classDef ask fill:#ffffff,stroke:#605e5c,color:#323130\n    classDef wait fill:#fff4ce,stroke:#c19c00,color:#323130\n    classDef azure fill:#e0f2f2,stroke:#038387,color:#323130\n    classDef data fill:#efe3ff,stroke:#8a3ffc,color:#323130\n    classDef good fill:#dff6dd,stroke:#107c10,color:#323130\n    classDef bad fill:#fde7e9,stroke:#a4262c,color:#323130"}]</script>
+<script>
+(() => {
+  'use strict';
+  const views = JSON.parse(document.getElementById('views').textContent);
+  const $ = id => document.getElementById(id);
+  const stage = $('stage'), world = $('world'), map = $('map'), viewBox = $('view'), tabs = document.querySelector('[role=tablist]');
+  const root = document.documentElement;
+  // colours per theme: [fill, border, text]; the light ones are the same as in the Markdown file
+  const colors = {
+    light: { default:['#deecf9','#0078d4','#323130'], entry:['#0078d4','#005a9e','#ffffff'], ask:['#ffffff','#605e5c','#323130'], wait:['#fff4ce','#c19c00','#323130'], azure:['#e0f2f2','#038387','#323130'], data:['#efe3ff','#8a3ffc','#323130'], good:['#dff6dd','#107c10','#323130'], bad:['#fde7e9','#a4262c','#323130'] },
+    dark:  { default:['#0c2f4e','#2899f5','#f3f2f1'], entry:['#0078d4','#6cb8f6','#ffffff'], ask:['#2d2c2b','#a19f9d','#f3f2f1'], wait:['#3f3410','#ffd335','#f3f2f1'], azure:['#0f3436','#00b7c3','#f3f2f1'], data:['#2d1f45','#b4a0ff','#f3f2f1'], good:['#1f3a1f','#54b054','#f3f2f1'], bad:['#442726','#f1707b','#f3f2f1'] }
+  };
+  const legend = { entry:'Start', default:'Step', ask:'Decision', azure:'Call to Azure', wait:'Wait or retry', data:'Stored data', good:'Returns a result', bad:'Throws an error' };
+  let current = 0, size = { w:1, h:1 }, pos = { x:0, y:0, k:1 }, mapScale = 1, run = 0;
+  const saved = {}, homed = {};
+
+  let theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  try { theme = localStorage.getItem('azapicall-theme') || theme; } catch { /* storage blocked */ }
+
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const fitScale = () => Math.min((stage.clientWidth - 60) / size.w, (stage.clientHeight - 100) / size.h);
+  const minScale = () => Math.min(0.1, fitScale() * 0.6);
+
+  function apply() {
+    // keep a part of the diagram on the screen, so it cannot get lost
+    const m = 90, W = stage.clientWidth, H = stage.clientHeight;
+    pos.x = clamp(pos.x, m - size.w * pos.k, W - m);
+    pos.y = clamp(pos.y, m - size.h * pos.k, H - m);
+    world.style.transform = `translate(${pos.x}px,${pos.y}px) scale(${pos.k})`;
+    stage.style.backgroundPosition = `${pos.x}px ${pos.y}px`;
+    $('level').textContent = Math.round(pos.k * 100) + '%';
+    const left = clamp(-pos.x / pos.k, 0, size.w), top = clamp(-pos.y / pos.k, 0, size.h);
+    const right = clamp((W - pos.x) / pos.k, 0, size.w), bottom = clamp((H - pos.y) / pos.k, 0, size.h);
+    Object.assign(viewBox.style, { left: 6 + left * mapScale + 'px', top: 6 + top * mapScale + 'px', width: (right - left) * mapScale + 'px', height: (bottom - top) * mapScale + 'px' });
+    map.classList.toggle('all', right - left > size.w - 1 && bottom - top > size.h - 1);
+    saved[current] = { ...pos };
+  }
+  function zoomAt(x, y, factor) {
+    const k = clamp(pos.k * factor, minScale(), 4);
+    pos = { x: x - (x - pos.x) * k / pos.k, y: y - (y - pos.y) * k / pos.k, k };
+    apply();
+  }
+  const zoomCenter = f => zoomAt(stage.clientWidth / 2, stage.clientHeight / 2, f);
+  function fit() {
+    const k = Math.min(fitScale(), 1.5);
+    pos = { k, x: (stage.clientWidth - size.w * k) / 2, y: (stage.clientHeight - 40 - size.h * k) / 2 };
+    apply();
+  }
+  function home() {
+    // first look: readable text, starting at the top
+    const k = Math.max(Math.min(fitScale(), 1.2), Math.min((stage.clientWidth - 60) / size.w, 0.8));
+    pos = { k, x: (stage.clientWidth - size.w * k) / 2, y: size.h * k > stage.clientHeight - 100 ? 30 : (stage.clientHeight - 40 - size.h * k) / 2 };
+    apply();
+    homed[current] = { ...pos };
+  }
+
+  function fail(message) {
+    const pre = document.createElement('pre'); pre.id = 'error'; pre.textContent = message;
+    $('error')?.remove(); stage.append(pre);
+  }
+  async function show(index, keep) {
+    const mine = ++run;
+    $('error')?.remove();
+    current = index;
+    const v = views[index], c = colors[theme], dark = theme === 'dark', text = dark ? '#f3f2f1' : '#323130';
+    root.dataset.theme = theme;
+    $('theme').lastElementChild.textContent = dark ? 'Light mode' : 'Dark mode';
+    $('about').firstElementChild.textContent = v.about;
+    [...tabs.children].forEach((t, i) => { t.setAttribute('aria-selected', i === index); t.tabIndex = i === index ? 0 : -1; });
+    $('legend').innerHTML = Object.entries(legend).filter(([k]) => k === 'default' || v.code.includes(':::' + k)).map(([k, t]) => `<li><i style="background:${c[k][0]};border-color:${c[k][1]}"></i>${t}</li>`).join('');
+    if (!window.mermaid) { fail('The diagram could not be drawn: Mermaid could not be loaded from cdn.jsdelivr.net. Check your internet connection, then reload the page.'); return; }
+    mermaid.initialize({
+      startOnLoad: false, securityLevel: 'strict', theme: 'base', maxTextSize: 200000,
+      themeVariables: { fontFamily: '"Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif', fontSize: '15px', lineColor: dark ? '#a19f9d' : '#605e5c', textColor: text, primaryTextColor: text, titleColor: text, clusterBkg: dark ? '#252423' : '#ffffff', clusterBorder: dark ? '#484644' : '#e1dfdd', edgeLabelBackground: dark ? '#1b1a19' : '#f3f2f1' },
+      layout: 'dagre', look: 'classic', suppressErrorRendering: true,
+      flowchart: { htmlLabels: true, curve: 'basis', nodeSpacing: 44, rankSpacing: 54, padding: 16, wrappingWidth: 420, useMaxWidth: false, subGraphTitleMargin: { top: 8, bottom: 14 } },
+      themeCSS: `.node rect,.node polygon,.node path,.node circle{stroke-width:1.6px} .node rect.label-container:not([rx='0']):not([style*='none']){rx:4px;ry:4px} .cluster rect{rx:4px;ry:4px} .cluster-label{font-weight:600;font-size:16px} .flowchart-link{stroke-width:1.7px} .edge-thickness-thick{stroke:${c.wait[1]} !important;stroke-width:3px !important} .edgeLabel{font-size:13.5px}`
+    });
+    const code = v.code.replace(/^\s*classDef .*$/gm, '') + '\n' + Object.entries(c).map(([k, [f, s, t]]) => `    classDef ${k} fill:${f},stroke:${s},color:${t}`).join('\n');
+    try {
+      const { svg } = await mermaid.render('diagram' + mine, code);
+      if (mine !== run) return;
+      world.innerHTML = svg;
+      const el = world.firstElementChild, b = el.viewBox.baseVal;
+      size = { w: b.width, h: b.height };
+      // group titles to the left, away from the arrows
+      el.querySelectorAll('.cluster').forEach(g => {
+        const r = g.querySelector('rect'), t = g.querySelector('.cluster-label');
+        if (r && t) t.setAttribute('transform', `translate(${+r.getAttribute('x') + 18}, ${+r.getAttribute('y') + 10})`);
+      });
+      el.setAttribute('width', size.w); el.setAttribute('height', size.h);
+      mapScale = Math.min(190 / size.w, 210 / size.h);
+      map.querySelector('svg')?.remove();
+      const small = el.cloneNode(true);
+      small.setAttribute('width', size.w * mapScale); small.setAttribute('height', size.h * mapScale);
+      map.prepend(small);
+      if (keep && saved[index]) { pos = { ...saved[index] }; apply(); } else home();
+      root.dataset.ready = index;
+    } catch (e) {
+      world.innerHTML = '';
+      fail(String(e.message || e));
+    }
+    history.replaceState(null, '', '#' + v.id);
+  }
+
+  views.forEach((v, i) => {
+    const t = document.createElement('button');
+    t.type = 'button'; t.textContent = v.title; t.setAttribute('role', 'tab');
+    t.onclick = e => { show(i, true); if (e.detail) stage.focus({ preventScroll: true }); };
+    tabs.append(t);
+  });
+  tabs.addEventListener('keydown', e => {
+    const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (d) { const n = (current + d + views.length) % views.length; tabs.children[n].focus(); show(n, true); e.preventDefault(); e.stopPropagation(); }
+  });
+  $('theme').onclick = () => {
+    theme = theme === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('azapicall-theme', theme); } catch { /* storage blocked */ }
+    show(current, true);
+  };
+  $('zoom').onclick = e => ({ in: () => zoomCenter(1.25), out: () => zoomCenter(0.8), fit })[e.target.dataset.do]?.();
+
+  // drag with one pointer, pinch with two
+  const pointers = new Map();
+  stage.addEventListener('pointerdown', e => {
+    if (e.target.closest('.panel') || e.button > 1) return;
+    e.preventDefault(); stage.focus({ preventScroll: true });
+    stage.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    stage.classList.add('dragging');
+  });
+  stage.addEventListener('pointermove', e => {
+    const p = pointers.get(e.pointerId);
+    if (!p) return;
+    const r = stage.getBoundingClientRect(), other = [...pointers].find(([id]) => id !== e.pointerId)?.[1];
+    if (other) {
+      const before = Math.hypot(p.x - other.x, p.y - other.y), after = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+      if (before > 0) zoomAt((e.clientX + other.x) / 2 - r.left, (e.clientY + other.y) / 2 - r.top, after / before);
+      pos.x += (e.clientX - p.x) / 2; pos.y += (e.clientY - p.y) / 2;
+    } else { pos.x += e.clientX - p.x; pos.y += e.clientY - p.y; }
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    apply();
+  });
+  const release = e => { pointers.delete(e.pointerId); if (!pointers.size) stage.classList.remove('dragging'); };
+  stage.addEventListener('pointerup', release);
+  stage.addEventListener('pointercancel', release);
+
+  stage.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = stage.getBoundingClientRect(), step = e.deltaY * (e.deltaMode === 1 ? 33 : 1);
+    zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-clamp(step, -150, 150) * (e.ctrlKey ? 0.008 : 0.0016)));
+  }, { passive: false });
+  stage.addEventListener('dblclick', e => {
+    if (e.target.closest('.panel')) return;
+    const r = stage.getBoundingClientRect();
+    zoomAt(e.clientX - r.left, e.clientY - r.top, e.shiftKey ? 1 / 1.7 : 1.7);
+  });
+  // the small map: click or drag to go there
+  const jump = e => {
+    const r = map.getBoundingClientRect();
+    pos.x = stage.clientWidth / 2 - (e.clientX - r.left - 7) / mapScale * pos.k;
+    pos.y = stage.clientHeight / 2 - (e.clientY - r.top - 7) / mapScale * pos.k;
+    apply();
+  };
+  map.addEventListener('pointerdown', e => { e.preventDefault(); map.setPointerCapture(e.pointerId); jump(e); });
+  map.addEventListener('pointermove', e => { if (map.hasPointerCapture(e.pointerId)) jump(e); });
+
+  addEventListener('keydown', e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const move = (x, y) => () => { pos.x += x; pos.y += y; apply(); };
+    const act = { '+': () => zoomCenter(1.25), '=': () => zoomCenter(1.25), '-': () => zoomCenter(0.8), '0': fit, ArrowLeft: move(80, 0), ArrowRight: move(-80, 0), ArrowUp: move(0, 80), ArrowDown: move(0, -80) }[e.key] || (views[e.key - 1] && (() => show(e.key - 1, true)));
+    if (act) { act(); e.preventDefault(); }
+  });
+  // a view that was not moved is laid out again for the new size
+  addEventListener('resize', () => { const h = homed[current]; h && h.x === pos.x && h.y === pos.y && h.k === pos.k ? home() : apply(); });
+  addEventListener('hashchange', () => { const n = views.findIndex(v => '#' + v.id === location.hash); if (n >= 0 && n !== current) show(n, true); });
+  document.fonts.ready.then(() => show(Math.max(0, views.findIndex(v => '#' + v.id === location.hash))));
+})();
+</script>
+</body>
+</html>

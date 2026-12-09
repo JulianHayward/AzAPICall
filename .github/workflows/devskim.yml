@@ -1,0 +1,41 @@
+# This workflow uses actions that are not certified by GitHub.
+# They are provided by a third-party and are governed by
+# separate terms of service, privacy policy, and support
+# documentation.
+#
+# DevSkim scans the code for insecure patterns (hard-coded secrets, weak cryptography, plain http, ...);
+# the findings are uploaded to the Security tab (code scanning). https://github.com/microsoft/DevSkim
+
+name: DevSkim
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+# nothing by default: the job sets what it needs (a job added without a 'permissions' block gets no token permissions)
+permissions: {}
+
+jobs:
+  lint:
+    if: github.repository == 'JulianHayward/AzAPICall'
+    name: DevSkim
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # only required for a private repository by the SARIF upload
+      contents: read # for actions/checkout to fetch code
+      security-events: write # to upload the SARIF results to code scanning
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run DevSkim scanner
+        uses: microsoft/DevSkim-Action@4b5047945a44163b94642a1cecc0d93a3f428cc6 # v1.0.16
+
+      - name: Upload DevSkim scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        with:
+          sarif_file: devskim-results.sarif

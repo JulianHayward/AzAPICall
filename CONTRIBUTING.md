@@ -1,10 +1,11 @@
 # Contributing to AzAPICall
 
-Contributions to code, documentation, examples, and regression tests are welcome. Review [README.md](README.md) for usage before starting.
+Contributions to code, documentation, examples, and regression tests are welcome. Read the [documentation](https://julianhayward.github.io/AzAPICall/) for usage before starting.
 
 ## Development setup
 
-- Use a currently supported PowerShell 7 release and Git.
+- Use a currently supported PowerShell 7 release and Git. The [dev container](.devcontainer/devcontainer.json) (also the GitHub Codespace of this repository) has PowerShell 7.6, `Az.Accounts`, `PSScriptAnalyzer` and Git. It deliberately does not install AzAPICall from the PowerShell Gallery: import the development manifest instead.
+- On a machine with AzAPICall installed from the PowerShell Gallery, `Import-Module AzAPICall` (by name) loads that version, not the code of this repository. Import by path, as shown below.
 - Start from a clean checkout or review your existing changes before building: the build overwrites generated files and one development helper.
 - Run the commands below from the **repository root**. The build uses paths relative to the working directory, not its own script directory.
 - Live API testing requires `Az.Accounts`, an authenticated Azure context, appropriate permissions, and network access. Offline mocks and local packaging do not require an Azure login.
@@ -26,6 +27,44 @@ Contributions to code, documentation, examples, and regression tests are welcome
 
 The [module loader](pwsh/module/dev/AzAPICall/AzAPICall.psm1) dot-sources the files in its `functions` directory. Development imports therefore load the individual files; built imports load the combined file. The manifest determines which functions are public. If adding a public function, review both package manifests.
 
+### Internal helper functions
+
+Some callers do not import the module inside `ForEach-Object -Parallel` runspaces. They copy only the function texts returned by `getAzAPICallFunctions` (`AzAPICall`, `AzAPICallBatch`, `createBearerToken`, `getJWTDetails`, `Logging`) and pass the configuration with `$using:`. Any other module function that `AzAPICall` or `AzAPICallBatch` calls would be "not recognized" there.
+
+Therefore:
+
+- `AzAPICall` and `AzAPICallBatch` call internal helpers (`azAPICall*` functions, such as `azAPICallAddResponseToCollection`, `azAPICallGetNextPage`, `azAPICallGetTargetEndpoint`, `azAPICallThrottle`) only if they are listed in [getAzAPICallInternalFunctions](pwsh/module/dev/AzAPICall/functions/getAzAPICallInternalFunctions.ps1).
+- The `POST`s that only read (safe to send again) are listed in one place, [azAPICallGetReadOnlyPostKind](pwsh/module/dev/AzAPICall/functions/azAPICallGetReadOnlyPostKind.ps1). `AzAPICallBatch` uses it to decide which `POST`s travel in envelopes, `AzAPICall` uses it to decide whether a request that got no HTTP response is sent again, and the error handler uses it to retry a 503 or 504 for reads only. Add a read-only action there, not in `AzAPICallBatch`. A `POST` that is missing there is treated as a write.
+- `initAzAPICall` stores their texts in `$AzAPICallConfiguration['AzAPICallInternalFunctions']`. At entry, `AzAPICall` and `AzAPICallBatch` define any missing helper from there, in their own scope.
+- **When adding a helper, add it to that list**, keep it free of module-scope state, and add a test that runs it in a runspace with only the function texts from `getAzAPICallFunctions`.
+- `Logging` cleans every message. Use [azAPICallCleanText](pwsh/module/dev/AzAPICall/functions/azAPICallCleanText.ps1) for text from answers, URIs and callers in an exception message. Both hold the same rules; change them together.
+- A link from an answer is followed only if [azAPICallGetNextLinkIssue](pwsh/module/dev/AzAPICall/functions/azAPICallGetNextLinkIssue.ps1) finds nothing against it.
+- `azAPICallUtcNowTicks` is the only place the throttle logic reads the clock; tests replace it.
+- `AzAPICall` has a hidden parameter `-internalCallInfo` (a hashtable; named so that no prefix of it collides with another parameter, for example `-cal` for `-caller`) for `AzAPICallBatch`: `AzAPICall` fills it with how the call ended (`Outcome`, `StatusCode`, `Tries`, `Pages`, `ErrorBody`, `Reason`). **Every exit of `AzAPICall` (`return`, `break` out of the request loop) calls `setCallInfo` with its outcome first**; keep that when adding an exit.
+
+### Error handler contract
+
+The built-in error handler (`AzAPICallErrorHandler` in [AzAPICallRuleSet.ps1](pwsh/module/dev/AzAPICall/functions/AzAPICallRuleSet.ps1)) takes no parameters. It runs in a child scope of `AzAPICall` and reads these variables from it:
+
+| Group | Variables |
+| --- | --- |
+| Configuration and call | `$AzAPICallConfiguration`, `$internalCallInfo` (set for the calls of `AzAPICallBatch`, for example `ReadOnlyEnvelope`; `$null` otherwise) |
+| Request and response | `$uri`, `$method`, `$body`, `$currentTask`, `$targetEndpoint`, `$targetCluster`, `$listenOn`, `$validateAccess`, `$unhandledErrorAction` |
+| Result of the attempt | `$actualStatusCode`, `$actualStatusCodePhrase`, `$catchResult` (parsed error body, or the plain text), `$rawException`, `$retryAfterSeconds` (wait requested by the server, or `$null`) |
+| Retry state | `$tryCounter`, `$retryAuthorizationFailed` (limit), `$retryState` (per-call counters; the handler may update them), `$throttleSettings` |
+
+The handler must not sleep or request tokens itself. It returns one of:
+
+| Response | Effect in `AzAPICall` |
+| --- | --- |
+| `@{ action = 'retry'; retryAfterSeconds = <n> }` | Waits `<n>` seconds (capped at `maxWaitSeconds`, unless that is 0), then retries. Add `throttled = $true` for throttling: the wait is shared per quota scope and counted against the throttle budget. |
+| `@{ action = 'refreshToken'; retryAfterSeconds = <n>; tokenRefreshLimit = <n> }` | Refreshes the token of the target endpoint (Kusto: the cluster) within the token-refresh budget, waits, retries. `tokenRefreshLimit` is optional. |
+| `@{ action = 'break' }` | Ends the call and returns the results collected so far. |
+| `@{ action = 'return'; returnVar = <value> }` | Ends the call and returns `<value>` (for example `'ResourceGroupNotFound'`). |
+| `@{ action = 'returnCollection' }` | Ends the call and returns the results collected so far. |
+
+Unhandled errors end in the handler itself: it logs and throws for `Stop`, or returns `break` for `Continue` and `ContinueQuiet`.
+
 ## How the build works
 
 This is a **packaging script**, not a compiler, test runner, or publisher. Stable and beta use the same development function sources, with separate manifests, loaders, and output directories.
@@ -36,7 +75,7 @@ For the selected package, the script performs these steps:
 2. **Check the Gallery version unless `-test` is supplied.** Call `Find-Module` for `AzAPICall` or `AzAPICallBeta`. If the returned version equals the development version, stop with a version-conflict error. This is an equality check, not a guarantee that the development version is newer or publishable.
 3. **Remove the selected package's previous outputs.** Delete its existing ZIP, combined functions file, copied manifest, and copied loader when present. This does not clean the entire output directory or the other package's output.
 4. **Regenerate the version helper in the source tree.** Overwrite [getAzAPICallVersion.ps1](pwsh/module/dev/AzAPICall/functions/getAzAPICallVersion.ps1) with a function returning the selected manifest version.
-5. **Concatenate functions.** Enumerate immediate `.ps1` files in the shared development functions directory, read each file as text, and append it to the selected combined functions file. The script does not explicitly sort files or resolve dependencies; avoid introducing order-dependent top-level execution.
+5. **Concatenate functions.** Enumerate immediate `.ps1` files in the shared development functions directory, read each file as text, and write them, each ending with exactly one line break, to the selected combined functions file in one go. The order is the name order in which PowerShell lists the directory (it sorts the listing itself, on every system); the script does not resolve dependencies, so avoid introducing order-dependent top-level execution.
 6. **Copy package metadata and loader.** Copy the selected development manifest and `.psm1` loader into the selected output directory.
 7. **Create a ZIP.** Archive the selected output directory with `Compress-Archive`. The archive is named after the package and placed alongside its output directory.
 
@@ -122,12 +161,39 @@ After an intended rebuild:
 4. Review the Git diff for unintended source, metadata, or generated changes. Use `git diff --check` to detect whitespace problems.
 5. Record what was tested, the PowerShell version, and whether tests were offline or live. Do not describe a successful build as a passing test suite.
 
+### Checks on pull requests
+
+These workflows run on every push and pull request to `main`. The first two can also be run locally from the repository root:
+
+| Workflow | What it checks | Local command |
+| --- | --- | --- |
+| Build consistency | The committed packages in `pwsh/module/build` and their ZIPs are what `buildModule.ps1 -test` (and `-test -beta`) makes from `pwsh/module/dev`. On pull requests: a package whose built code changes needs a higher version (`ModuleVersion`, or the same version with a later `Prerelease` label or none). Runs on Windows. | `./pwsh/module/testBuildConsistency.ps1` (clean working tree), `./pwsh/module/testBuildConsistency.ps1 -BaseRef origin/main` |
+| PSScriptAnalyzer | `pwsh/` with the [settings](.github/linters/.powershell-psscriptanalyzer.psd1), without the build output. The accepted findings are listed per rule and file in the script; any other finding fails. Lower a count when a change removes findings. | `./pwsh/module/testScriptAnalyzer.ps1` |
+| zizmor | Security of the workflows themselves (permissions, pinned actions, script injection). | |
+| DevSkim | Insecure code patterns; findings go to the Security tab and do not fail the run. | |
+| Scorecard | Supply-chain practices of the repository (push to `main` only); the result is published. | |
+| Dev container | Builds the [dev container](.devcontainer/devcontainer.json) and checks it inside: PowerShell version, modules, Git, no AzAPICall from the PowerShell Gallery, the development manifest imports, the extensions match [.vscode/extensions.json](.vscode/extensions.json). Runs when these files change and monthly. | `pwsh -NoProfile -File pwsh/module/testDevContainer.ps1` (inside the container) |
+
+Actions are pinned to a commit SHA with the version as a comment; Dependabot proposes updates of the actions and of the dev container features weekly, for releases at least 14 days old. Jobs run only in `JulianHayward/AzAPICall`, not in copies of the repository.
+
+## Documentation
+
+The [documentation site](https://julianhayward.github.io/AzAPICall/) is the folder [docs](docs). GitHub Pages publishes it from `main`, so a merge to `main` puts it online.
+
+- The pages are the Markdown files in `docs`. Link between them with the `.md` name; GitHub Pages turns these links into `.html`. Don't write two opening braces, or an opening brace and a percent sign, in a page: they have a special meaning in Jekyll.
+- A new page also needs an entry in the menu ([default.html](docs/_layouts/default.html)).
+- The diagram is [docs/_diagram/how-it-works.md](docs/_diagram/how-it-works.md) (Mermaid). `docs/how-it-works.html` is made from it; don't edit it directly. After a change, run:
+
+```powershell
+./docs/_diagram/Build-Diagram.ps1 -Open
+```
+
 ## Submitting a contribution
 
 - Keep changes focused and describe the problem, expected behavior, and compatibility impact.
 - Include a reproducible example or regression check where practical. Remove credentials and sensitive tenant/resource information from examples and logs.
-- Update documentation when parameters, endpoint support, output shapes, or failure behavior change.
+- Update the [documentation](#documentation) when parameters, endpoint support, output shapes, or failure behavior change.
 - Generated distribution files are maintained in this repository. For contributions that include a rebuild, include the corresponding source and intended generated-file changes together; coordinate ZIP/release-artifact inclusion with the maintainer.
-- Documentation-only or explicitly source-only contributions need not rebuild. State clearly if built distributions remain unchanged.
+- Documentation-only contributions need not rebuild. A source-only contribution fails the build consistency check until the packages are rebuilt; say so in the pull request, and the maintainer rebuilds (and raises the version) before merging.
 - Avoid unrelated stable/beta version changes or artifacts produced accidentally while testing.
 - In the pull request, list the files or behavior changed, validation performed, known limitations, and whether the stable or beta package was rebuilt.

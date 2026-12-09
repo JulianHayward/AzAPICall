@@ -1,0 +1,8 @@
+# GitHub Pages turns the Markdown files of this folder into pages; the look is in _layouts/default.html
+title: AzAPICall
+description: PowerShell module for calling Azure APIs
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default

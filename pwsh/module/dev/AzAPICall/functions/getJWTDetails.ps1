@@ -21,7 +21,11 @@
         $token
     )
     #JWTDetails https://www.powershellgallery.com/packages/JWTDetails/1.0.2
-    if (!$token -contains ('.') -or !$token.StartsWith('eyJ')) { Logging -preventWriteOutput $true -logMessage 'Invalid token' -logMessageWriteMethod 'Error' -ErrorAction Stop }
+    #a JWT has three dot-separated parts and starts with the encoded '{"' of its header
+    if ($token -notlike '*.*.*' -or -not $token.StartsWith('eyJ')) {
+        Logging -preventWriteOutput $true -logMessage 'Invalid token' -logMessageWriteMethod 'Error'
+        throw 'Error - getJWTDetails: invalid token (not a JWT)'
+    }
 
     #Token
     foreach ($i in 0..1) {

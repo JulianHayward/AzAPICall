@@ -1,0 +1,112 @@
+/* Documentation of AzAPICall. Colours, font, corners and shadows: the design tokens of the Azure Governance Visualizer portal
+   (azadvertizer.net/azgovvizv4/css/azgovviz-portal_001_001.css) */
+:root {
+  --az-font:"Segoe UI", "Segoe UI Web (West European)", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --az-font-mono:"Cascadia Code", Consolas, "Courier New", monospace;
+  --az-radius:4px; --az-topbar-h:40px; --az-shadow-2:0 0.3px 0.9px rgba(0,0,0,.10), 0 1.6px 3.6px rgba(0,0,0,.13);
+  --az-topbar-bg:#1b1a19; --az-page-bg:#f3f2f1; --az-nav-bg:#ffffff; --az-card-bg:#ffffff; --az-card-bg-alt:#faf9f8; --az-border:#e1dfdd;
+  --az-text:#323130; --az-text-secondary:#605e5c; --az-hover:#f3f2f1; --az-selected:#edebe9; --az-accent:#0078d4; --az-accent-hover:#106ebe; --az-link:#005a9e;
+  --az-warning:#c19c00; --az-warning-soft:#fff4ce; --az-json-key:#0451a5; --az-json-string:#a31515; --az-json-number:#096c47; --az-json-keyword:#0000ff;
+  color-scheme:light;
+}
+:root[data-theme=dark] {
+  --az-topbar-bg:#0f0f0f; --az-page-bg:#1b1a19; --az-nav-bg:#201f1e; --az-card-bg:#252423; --az-card-bg-alt:#2d2c2b; --az-border:#484644;
+  --az-text:#f3f2f1; --az-text-secondary:#c8c6c4; --az-hover:#323130; --az-selected:#3b3a39; --az-accent:#2899f5; --az-accent-hover:#3aa0f3; --az-link:#6cb8f6;
+  --az-warning:#ffd335; --az-warning-soft:#3f3410; --az-json-key:#9cdcfe; --az-json-string:#ce9178; --az-json-number:#b5cea8; --az-json-keyword:#569cd6;
+  color-scheme:dark;
+}
+*, *::before, *::after { box-sizing:border-box; }
+html, body { height:100%; margin:0; }
+body { background:var(--az-page-bg); color:var(--az-text); font:15px/1.6 var(--az-font); overflow:hidden; }
+a { color:var(--az-link); }
+a:hover { color:var(--az-accent-hover); }
+:focus-visible { outline:2px solid var(--az-accent); outline-offset:1px; }
+.skip { position:absolute; left:-9999px; top:4px; z-index:10; padding:6px 12px; border-radius:var(--az-radius); background:#0078d4; color:#fff; }
+.skip:focus { left:8px; color:#fff; }
+
+/* top bar */
+.topbar { display:flex; align-items:center; gap:4px; height:var(--az-topbar-h); padding:0 8px 0 16px; background:var(--az-topbar-bg); color:#fff; font-size:13px; }
+.topbar a { color:inherit; text-decoration:none; }
+.brand { font-size:15px; font-weight:600; letter-spacing:.1px; white-space:nowrap; }
+.brand small { margin-left:8px; font-size:12px; font-weight:400; opacity:.75; }
+.space { flex:1; }
+.toplink { padding:4px 10px; border-radius:var(--az-radius); white-space:nowrap; }
+.topbar button { display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; padding:0; border:0; border-radius:var(--az-radius); background:transparent; color:inherit; cursor:pointer; }
+.topbar button:hover, .toplink:hover { background:rgba(255,255,255,.12); }
+.topbar svg { width:17px; height:17px; fill:currentColor; }
+.topbar #menu { display:none; margin-left:-8px; }
+
+/* menu, text, "on this page" */
+.shell { display:flex; height:calc(100% - var(--az-topbar-h)); }
+#nav { flex:0 0 240px; overflow-y:auto; padding:12px 0; background:var(--az-nav-bg); border-right:1px solid var(--az-border); font-size:13px; }
+#nav a { position:relative; display:flex; align-items:center; min-height:34px; padding:0 16px; color:var(--az-text); text-decoration:none; }
+#nav a:hover { background:var(--az-hover); }
+#nav a:focus-visible { outline-offset:-2px; }
+#nav a[aria-current] { background:var(--az-selected); font-weight:600; }
+#nav a[aria-current]::before { content:""; position:absolute; left:0; top:8px; bottom:8px; width:3px; border-radius:2px; background:var(--az-accent); }
+#nav h2, #toc h2 { margin:18px 0 4px; padding:0 16px; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.4px; color:var(--az-text-secondary); }
+.scroll { flex:1; min-width:0; display:flex; align-items:flex-start; gap:24px; overflow-y:auto; scroll-behavior:smooth; padding:24px; scroll-padding-top:16px; }
+.scroll:focus { outline:none; }
+main { flex:0 1 1000px; min-width:0; padding:28px 40px 44px; background:var(--az-card-bg); border:1px solid var(--az-border); border-radius:var(--az-radius); box-shadow:var(--az-shadow-2); }
+#toc { position:sticky; top:0; flex:0 0 220px; max-height:calc(100vh - 100px); overflow-y:auto; font-size:13px; }
+#toc h2 { margin-top:4px; padding:0 12px; }
+#toc a { display:block; padding:3px 12px; border-left:2px solid var(--az-border); color:var(--az-text-secondary); text-decoration:none; line-height:1.4; }
+#toc a.sub { padding-left:24px; }
+#toc a:hover { color:var(--az-text); }
+#toc a.on { border-left-color:var(--az-accent); color:var(--az-text); font-weight:600; }
+
+/* text */
+main > :first-child { margin-top:0; }
+main h1 { margin:0 0 12px; font-size:28px; line-height:1.25; font-weight:600; }
+main h2 { margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--az-border); font-size:20px; line-height:1.3; font-weight:600; }
+main h3 { margin:26px 0 8px; font-size:16px; font-weight:600; }
+main p, main ul, main ol { margin:0 0 14px; }
+main li { margin:4px 0; }
+main h1 + p { font-size:16.5px; }
+.anchor { margin-left:8px; color:var(--az-text-secondary); text-decoration:none; font-weight:400; opacity:0; }
+:is(h2, h3):hover .anchor, .anchor:focus { opacity:1; }
+b, strong { font-weight:600; }
+
+/* code */
+main code { font-family:var(--az-font-mono); font-size:.88em; padding:1px 5px; border-radius:3px; background:var(--az-hover); overflow-wrap:anywhere; }
+main pre { margin:0 0 16px; padding:14px 16px; overflow-x:auto; border:1px solid var(--az-border); border-radius:var(--az-radius); background:var(--az-card-bg-alt); line-height:1.5; tab-size:4; }
+main pre code { padding:0; background:none; font-size:13px; overflow-wrap:normal; }
+main :is(code, pre) { font-variant-ligatures:none; }
+.code { position:relative; }
+.code > button { position:absolute; top:6px; right:6px; padding:3px 10px; border:1px solid var(--az-border); border-radius:var(--az-radius); background:var(--az-card-bg); color:var(--az-text); font:12px var(--az-font); cursor:pointer; opacity:0; }
+.code:hover > button, .code > button:focus { opacity:1; }
+@media (hover:none) { .code > button { opacity:1; } }
+/* code colours: GitHub Pages marks up the code with these classes (Rouge) */
+pre :is(.c, .c1, .cm, .cs) { color:var(--az-text-secondary); font-style:italic; }
+pre :is(.s, .s1, .s2, .se, .sb, .sh, .si) { color:var(--az-json-string); }
+pre :is(.k, .kc, .kd, .kr) { color:var(--az-json-keyword); }
+pre :is(.nv, .na, .nl, .nt, .vg, .vc) { color:var(--az-json-key); }
+pre :is(.m, .mi, .mf) { color:var(--az-json-number); }
+
+/* tables and notes */
+.table { margin:0 0 16px; overflow-x:auto; border:1px solid var(--az-border); border-radius:var(--az-radius); }
+main table { width:100%; border-collapse:collapse; font-size:13.5px; line-height:1.5; }
+main th, main td { padding:8px 12px; text-align:left; vertical-align:top; border-top:1px solid var(--az-border); }
+main th { background:var(--az-card-bg-alt); font-weight:600; border-top:0; }
+main td:first-child { min-width:120px; }
+main td code { overflow-wrap:break-word; }
+main blockquote { margin:0 0 16px; padding:10px 16px; border-left:3px solid var(--az-warning); border-radius:0 var(--az-radius) var(--az-radius) 0; background:var(--az-warning-soft); }
+main blockquote p:last-child { margin:0; }
+main blockquote code { background:rgba(127,127,127,.18); }
+
+@media (max-width:1240px) { #toc { display:none; } }
+@media (max-width:800px) {
+  .topbar #menu { display:inline-flex; }
+  .brand small, .toplink { display:none; }
+  #nav { position:fixed; z-index:5; top:var(--az-topbar-h); bottom:0; left:0; width:260px; visibility:hidden; transform:translateX(-100%); transition:transform .15s; }
+  #nav.open { visibility:visible; transform:none; box-shadow:0 8px 24px rgba(0,0,0,.2); }
+  .scroll { padding:0; }
+  main table { min-width:560px; }
+  main { flex-basis:100%; padding:20px 16px 40px; border:0; border-radius:0; box-shadow:none; }
+}
+@media print {
+  html, body, .shell, .scroll { display:block; height:auto; overflow:visible; }
+  .topbar, #nav, #toc, .code > button, .skip { display:none; }
+  main { border:0; box-shadow:none; }
+}
+@media (prefers-reduced-motion:reduce) { .scroll { scroll-behavior:auto; } #nav { transition:none; } }

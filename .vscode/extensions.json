@@ -1,0 +1,8 @@
+{
+    //suggested when the repository is opened in VS Code; the dev container (.devcontainer/devcontainer.json) installs the same
+    //list - checked by pwsh/module/testDevContainer.ps1
+    "recommendations": [
+        "ms-vscode.powershell",
+        "github.vscode-github-actions"
+    ]
+}
