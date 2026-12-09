@@ -372,7 +372,10 @@ function AzAPICall {
             $rawException = $_
             #the exception keeps the request it was thrown for, including the bearer token: remove the token at once (the exception
             #stays in $Error and is kept in the API call tracking, which callers export, for example with ConvertTo-Json)
-            foreach ($requestMessage in @($rawException.TargetObject, $rawException.Exception.Response.RequestMessage)) {
+            #only an HttpResponseException has a Response (Set-StrictMode would stop at the property of another exception)
+            $requestMessages = @($rawException.TargetObject)
+            if ($rawException.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException] -and $rawException.Exception.Response) { $requestMessages += $rawException.Exception.Response.RequestMessage }
+            foreach ($requestMessage in $requestMessages) {
                 if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
                     $null = $requestMessage.Headers.Remove('Authorization')
                 }
@@ -1882,6 +1885,8 @@ function AzAPICallBatch {
     function invokeARMBatchPolling {
         #polls an asynchronous ARM /batch result (202 + Location); returns @{ Items } or @{ Failure }
         param ([Parameter(Mandatory)][string]$location, $retryAfter, [Parameter(Mandatory)][double]$timeoutSeconds)
+        $linkIssue = azAPICallGetNextLinkIssue -uri "$armUrl/batch?api-version=2020-06-01" -nextUri $location -method 'GET' -AzAPICallConfiguration $AzAPICallConfiguration
+        if ($linkIssue) { return @{ Failure = "polling location not followed: $linkIssue" } }
         $waitedSeconds = 0.0
         $firstWait = 2.0
         $retryAfterNumber = 0.0
@@ -1915,6 +1920,8 @@ function AzAPICallBatch {
             while ($true) {
                 foreach ($item in @($pageContent.value) + @($pageContent.responses)) { if ($null -ne $item) { $null = $items.Add($item) } }
                 if (-not $pageContent.nextLink -or $pageCount -ge 50) { break }
+                $linkIssue = azAPICallGetNextLinkIssue -uri $location -nextUri $pageContent.nextLink -method 'GET' -AzAPICallConfiguration $AzAPICallConfiguration
+                if ($linkIssue) { return @{ Failure = "result page not followed: $linkIssue" } }
                 $pageCount++
                 $page = getRawResponseParts -response (AzAPICall @pollCall -uri $pageContent.nextLink)
                 if ($page.Status -ne 200 -or $null -eq $page.Content) { return @{ Failure = "result page returned $(if ($page.Status) { $page.Status } else { 'no response' })" } }
@@ -2946,7 +2953,7 @@ function AzAPICallErrorHandler {
 
     }
 
-    elseif ($currentTask -eq 'Check AAD UserType' -and $catchResult.error.code -like '*Authorization_RequestDenied*') {
+    elseif ($currentTask -eq 'Check AAD UserType' -and $targetEndpoint -eq 'MicrosoftGraph' -and $uri -like '*/v1.0/me?*' -and $catchResult.error.code -like '*Authorization_RequestDenied*') {
         Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - (plain : $catchResult) - AzAPICall: cannot get the executing user´s userType information (member/guest) - return 'unknown'"
         $response = @{
             action    = 'return' #break or return or returnCollection
@@ -3509,14 +3516,35 @@ function createBearerToken {
             }
         }
         catch {
-            #a failed Invoke-RestMethod keeps its request in the error (also in $Error): remove the Authorization header and the body,
-            #which holds the client assertion, as AzAPICall does for its own requests
-            $removeRequestSecrets = {
-                param($errorRecord)
-                foreach ($requestMessage in @($errorRecord.TargetObject, $errorRecord.Exception.Response.RequestMessage)) {
-                    if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
-                        $null = $requestMessage.Headers.Remove('Authorization')
-                        $requestMessage.Content = $null
+            #sends a request of the OIDC fallback: up to 3 tries on a temporary failure (no answer, 408, 429, 5xx), then the error message.
+            #A failed Invoke-RestMethod keeps its request in the error (also in $Error): the Authorization header is removed at once, as
+            #AzAPICall does for its own requests. The request is already disposed then: its body can no longer be read, nor changed.
+            #-Debug:$false: with -Debug (or DebugPreference 'Continue'), Invoke-RestMethod would print the tokens
+            $invokeOidcRequest = {
+                param([hashtable]$requestParameters, [string]$errorMessage)
+                $maxTries = 3
+                for ($try = 1; $try -le $maxTries; $try++) {
+                    try {
+                        return Invoke-RestMethod @requestParameters -ErrorAction Stop -Debug:$false
+                    }
+                    catch {
+                        $errorRecord = $_
+                        $response = if ($errorRecord.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException]) { $errorRecord.Exception.Response }
+                        $requestMessages = @($errorRecord.TargetObject)
+                        if ($response) { $requestMessages += $response.RequestMessage }
+                        foreach ($requestMessage in $requestMessages) {
+                            if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
+                                $null = $requestMessage.Headers.Remove('Authorization')
+                            }
+                        }
+                        $statusCode = if ($response) { [int]$response.StatusCode } else { 0 }
+                        $isTemporary = $statusCode -eq 0 -or $statusCode -in @(408, 429) -or $statusCode -ge 500
+                        if (-not $isTemporary -or $try -eq $maxTries) {
+                            Logging -preventWriteOutput $true -logMessage " -ERROR: $errorMessage" -logMessageWriteMethod 'Error'
+                            throw "Error - $errorMessage"
+                        }
+                        Logging -preventWriteOutput $true -logMessage " $errorMessage - try $try of $maxTries failed ($(if ($statusCode) { $statusCode } else { 'no response' })); trying again"
+                        Start-Sleep -Seconds (2 * $try)
                     }
                 }
             }
@@ -3551,15 +3579,7 @@ function createBearerToken {
                     throw "Error - OIDC - Unknown codeRunPlatform '$CodeRunPlatform'"
                 }
 
-                #Debug: with -Debug (or DebugPreference 'Continue'), Invoke-RestMethod would print the tokens
-                try {
-                    $bearerToken = Invoke-RestMethod $loginUri -Method POST -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop -Debug:$false
-                }
-                catch {
-                    & $removeRequestSecrets $_
-                    Logging -preventWriteOutput $true -logMessage " -ERROR: OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'" -logMessageWriteMethod 'Error'
-                    throw "Error - OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'"
-                }
+                $bearerToken = & $invokeOidcRequest @{ Uri = $loginUri; Method = 'POST'; Body = $body; ContentType = 'application/x-www-form-urlencoded' } "OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'"
 
                 <# Output the token
                 $payloadBearerToken = ($bearerToken.access_token -split '\.')[1]
@@ -3579,14 +3599,7 @@ function createBearerToken {
 
                         $audience = ($AzApiCallConfiguration['azAPIEndpointUrls']).TokenExchangeAudience
                         $url = '{0}&audience={1}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_URL, $audience
-                        try {
-                            $gitHubJWT = Invoke-RestMethod $url -Headers @{Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } -ErrorAction Stop -Debug:$false
-                        }
-                        catch {
-                            & $removeRequestSecrets $_
-                            Logging -preventWriteOutput $true -logMessage '-ERROR: OIDC GH - Could not get OIDC token from GitHub' -logMessageWriteMethod 'Error'
-                            throw 'Error - OIDC GH - Could not get OIDC token from GitHub'
-                        }
+                        $gitHubJWT = & $invokeOidcRequest @{ Uri = $url; Headers = @{ Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } } 'OIDC GH - Could not get OIDC token from GitHub'
 
                         $createBearerTokenFromLoginEndPointSplat = @{
                             'TokenRequestEndPoint'   = $tokenRequestEndPoint
@@ -3634,18 +3647,8 @@ function createBearerToken {
                                 'Authorization' = "Bearer $($env:SYSTEM_ACCESSTOKEN)"
                             }
                             'ContentType' = 'application/json'
-                            'ErrorAction' = 'Stop'
-                            'Debug'       = $false
                         }
-
-                        try {
-                            $oidcToken = (Invoke-RestMethod @InvokeSplat).oidcToken
-                        }
-                        catch {
-                            & $removeRequestSecrets $_
-                            Logging -preventWriteOutput $true -logMessage '-ERROR: OIDC ADO - Could not get OIDC token from Azure DevOps' -logMessageWriteMethod 'Error'
-                            throw 'Error - OIDC ADO - Could not get OIDC token from Azure DevOps'
-                        }
+                        $oidcToken = (& $invokeOidcRequest $invokeSplat 'OIDC ADO - Could not get OIDC token from Azure DevOps').oidcToken
                         #endregion get token
 
                         $createBearerTokenFromLoginEndPointSplat = @{
@@ -4067,13 +4070,16 @@ function initAzAPICall {
     }
 
     $userInformation = testUserType -AzApiCallConfiguration $AzAPICallConfiguration
-    #'n/a' (not a user) or 'unknown' (the user may not read its own object)
+    #a text: 'n/a' (not a user), 'unknown' (the user may not read its own object), or an answer that is no user object
     if ($userInformation -isnot [string]) {
         $AzApiCallConfiguration['htParameters'].userType = $userInformation.userType
         $AzApiCallConfiguration['htParameters'].userObjectId = $userInformation.id
     }
+    elseif ($userInformation -eq 'n/a') {
+        $AzApiCallConfiguration['htParameters'].userType = 'n/a'
+    }
     else {
-        $AzApiCallConfiguration['htParameters'].userType = $userInformation
+        $AzApiCallConfiguration['htParameters'].userType = 'unknown'
     }
 
     getARMLocations -AzApiCallConfiguration $AzAPICallConfiguration
