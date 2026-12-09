@@ -2946,7 +2946,7 @@ function AzAPICallErrorHandler {
 
     }
 
-    elseif ($currentTask -eq 'Checking AAD UserType' -and $catchResult.error.code -like '*Authorization_RequestDenied*') {
+    elseif ($currentTask -eq 'Check AAD UserType' -and $catchResult.error.code -like '*Authorization_RequestDenied*') {
         Logging -preventWriteOutput $true -logMessage "$defaultErrorInfo - (plain : $catchResult) - AzAPICall: cannot get the executing user´s userType information (member/guest) - return 'unknown'"
         $response = @{
             action    = 'return' #break or return or returnCollection
@@ -3509,6 +3509,18 @@ function createBearerToken {
             }
         }
         catch {
+            #a failed Invoke-RestMethod keeps its request in the error (also in $Error): remove the Authorization header and the body,
+            #which holds the client assertion, as AzAPICall does for its own requests
+            $removeRequestSecrets = {
+                param($errorRecord)
+                foreach ($requestMessage in @($errorRecord.TargetObject, $errorRecord.Exception.Response.RequestMessage)) {
+                    if ($requestMessage -is [System.Net.Http.HttpRequestMessage]) {
+                        $null = $requestMessage.Headers.Remove('Authorization')
+                        $requestMessage.Content = $null
+                    }
+                }
+            }
+
             function createBearerTokenFromLoginEndPoint {
                 param (
                     [Parameter(Mandatory)]
@@ -3544,6 +3556,7 @@ function createBearerToken {
                     $bearerToken = Invoke-RestMethod $loginUri -Method POST -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop -Debug:$false
                 }
                 catch {
+                    & $removeRequestSecrets $_
                     Logging -preventWriteOutput $true -logMessage " -ERROR: OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'" -logMessageWriteMethod 'Error'
                     throw "Error - OIDC - Failed to get Bearer Token from Login endpoint '$loginUri'"
                 }
@@ -3566,7 +3579,14 @@ function createBearerToken {
 
                         $audience = ($AzApiCallConfiguration['azAPIEndpointUrls']).TokenExchangeAudience
                         $url = '{0}&audience={1}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_URL, $audience
-                        $gitHubJWT = Invoke-RestMethod $url -Headers @{Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } -Debug:$false
+                        try {
+                            $gitHubJWT = Invoke-RestMethod $url -Headers @{Authorization = ('bearer {0}' -f $ENV:ACTIONS_ID_TOKEN_REQUEST_TOKEN) } -ErrorAction Stop -Debug:$false
+                        }
+                        catch {
+                            & $removeRequestSecrets $_
+                            Logging -preventWriteOutput $true -logMessage '-ERROR: OIDC GH - Could not get OIDC token from GitHub' -logMessageWriteMethod 'Error'
+                            throw 'Error - OIDC GH - Could not get OIDC token from GitHub'
+                        }
 
                         $createBearerTokenFromLoginEndPointSplat = @{
                             'TokenRequestEndPoint'   = $tokenRequestEndPoint
@@ -3622,6 +3642,7 @@ function createBearerToken {
                             $oidcToken = (Invoke-RestMethod @InvokeSplat).oidcToken
                         }
                         catch {
+                            & $removeRequestSecrets $_
                             Logging -preventWriteOutput $true -logMessage '-ERROR: OIDC ADO - Could not get OIDC token from Azure DevOps' -logMessageWriteMethod 'Error'
                             throw 'Error - OIDC ADO - Could not get OIDC token from Azure DevOps'
                         }
@@ -4046,7 +4067,8 @@ function initAzAPICall {
     }
 
     $userInformation = testUserType -AzApiCallConfiguration $AzAPICallConfiguration
-    if ($userInformation -ne 'n/a') {
+    #'n/a' (not a user) or 'unknown' (the user may not read its own object)
+    if ($userInformation -isnot [string]) {
         $AzApiCallConfiguration['htParameters'].userType = $userInformation.userType
         $AzApiCallConfiguration['htParameters'].userObjectId = $userInformation.id
     }
@@ -4441,8 +4463,14 @@ function testUserType {
         $checkUserType = AzAPICall -AzAPICallConfiguration $AzAPICallConfiguration -uri $uri -method $method -listenOn 'Content' -currentTask $currentTask
         $userType = $checkUserType
 
-        Logging -preventWriteOutput $true -logMessage "  AAD UserType: $($userType.userType); AAD identityId: $($userType.id)" -logMessageForegroundColor 'Yellow'
-        Logging -preventWriteOutput $true -logMessage '  AAD UserType check succeeded' -logMessageForegroundColor 'Green'
+        if ($userType -is [string]) {
+            #'unknown': the user may not read its own object (see the error rules)
+            Logging -preventWriteOutput $true -logMessage "  AAD UserType: $userType" -logMessageForegroundColor 'Yellow'
+        }
+        else {
+            Logging -preventWriteOutput $true -logMessage "  AAD UserType: $($userType.userType); AAD identityId: $($userType.id)" -logMessageForegroundColor 'Yellow'
+            Logging -preventWriteOutput $true -logMessage '  AAD UserType check succeeded' -logMessageForegroundColor 'Green'
+        }
     }
     return $userType
 }
